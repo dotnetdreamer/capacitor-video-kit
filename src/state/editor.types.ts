@@ -8,7 +8,8 @@ export type EditorSelection =
   | { kind: 'audio'; id: string }
   | { kind: 'voice'; id: string }
   | { kind: 'zoom'; id: string }
-  | { kind: 'audioEffect'; id: string };
+  | { kind: 'audioEffect'; id: string }
+  | { kind: 'track'; id: string };
 
 /**
  * The sheets that can slide up over the timeline and the toolbar. One at a time; opening one closes
@@ -35,7 +36,8 @@ export type EditorPanel =
   | 'audioEffects'
   | 'focus'
   | 'slip'
-  | 'cutout';
+  | 'cutout'
+  | 'track';
 
 /**
  * What the bottom row shows when nothing more specific applies. `root` is the main tool list; the
@@ -161,3 +163,40 @@ export type MatteState =
 
 /** What the Cutout sheet is about: a segment on the timeline, or a photo layer. */
 export type CutoutSubject = { kind: 'clip'; clip: EditClip } | { kind: 'overlay'; overlay: ImageOverlay };
+
+/**
+ * The Track sheet's box on the frame: what the next run follows. Its middle in 0..1 of the frame, and
+ * its size as fractions of the frame's width and of its height, so a square box is `w * width ===
+ * h * height`.
+ */
+export interface TrackAim {
+  cx: number;
+  cy: number;
+  w: number;
+  h: number;
+}
+
+/** A tracking run under way, as the sheet and the preview show it. */
+export interface TrackRunView {
+  /** The track being fixed; null for a run that makes a new one. */
+  trackId: string | null;
+  /** The layer a new track is pinned to once it lands; null from the main row's Track tool, and for a fix. */
+  overlayId: string | null;
+  clipId: string;
+  clipKey: string;
+  /** The output instant the box was drawn at: the frame the run starts from, and the one it is shown over. */
+  outputMs: number;
+  /** A new track, or a fix of the one shown. */
+  mode: 'new' | 'fix';
+  /**
+   * The run is following a face, and the track it lands as is named for one: so the row a run fills in
+   * is named as the row it becomes. Said from the start by a run a sticker let go on a face began, and
+   * by any other once its first frame has found the face. Absent is anything else.
+   */
+  face?: boolean;
+  /**
+   * 0..1, in whole percent, so the sheet repaints only when the number it shows changes. The frame
+   * being read is [EditorStore.trackLive], which changes every frame and only the preview reads.
+   */
+  progress: number;
+}

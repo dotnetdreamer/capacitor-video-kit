@@ -98,6 +98,18 @@ export { readFileBlob, readVoiceTake } from './host/read-file';
 export { filePickerCancelled } from './host/file-picker';
 
 /*
+ * The face finder's files, for a host whose editor runs on the browser defaults above rather than on
+ * `composerMediaHost()`, and so has no reason to reach the root: where its model is, and the call that
+ * fetches its files ahead of their first use. The root exports the same two, and either reaches the one
+ * finder a page has: the root's copy of it, this entry's and the standalone elements' all go by what any
+ * of them is told (`faces.ts` says how), so a host calls whichever it already imports from.
+ */
+export { configureWebFaces, prepareFaceFinder } from './video-composer/web/faces';
+export type { WebFacesFiles } from './video-composer/web/faces';
+export { PUBLIC_FACE_FILES, faceFilesIn } from './video-composer/web/face-files';
+export type { FaceFilesSource } from './video-composer/web/face-files';
+
+/*
  * The reader the timeline draws a clip's sound with, for a host that wants to measure a picked
  * clip's sound itself before the editor opens - where in it the loudest thing happens, say - with
  * the same reader the timeline uses: one byte per [WAVEFORM_STEP_MS] of source, from the streamed

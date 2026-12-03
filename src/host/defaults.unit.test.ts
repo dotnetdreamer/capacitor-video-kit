@@ -181,6 +181,11 @@ describe('the browser media host', () => {
     });
     expect(urls).toEqual([]);
   });
+
+  it('answers no face finder, rather than refusing, where its files are not served', async () => {
+    // Nothing serves MediaPipe to a test: the answer a host gets on a page that does not serve it either.
+    await expect(resolveEditorHost().media.faceFinder!()).resolves.toBeNull();
+  });
 });
 
 /* A page's Downloads are the browser's, and every sound the page's library keeps is a WAV. */

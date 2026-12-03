@@ -1,6 +1,20 @@
 import type { Signal } from '@preact/signals-core';
 
-import { MAX_SCALE, MIN_SCALE, clamp, findClip, isOverlayVisibleAt, type ClipFramingPatch, type EditOverlay, type EditPlacement, type EditRect } from '../../editor';
+import {
+  MAX_SCALE,
+  MIN_SCALE,
+  clamp,
+  findClip,
+  isOverlayVisibleAt,
+  trackStretches,
+  trackedThingAt,
+  type ClipFramingPatch,
+  type EditOverlay,
+  type EditPlacement,
+  type EditRect,
+  type EditTrack,
+  type TrackScene,
+} from '../../editor';
 import {
   MIN_CLIP_RECT,
   MIN_CROP,
@@ -17,8 +31,10 @@ import {
   type CropSide,
   type FrameBox,
 } from '../../state/clip-framing';
-import type { CoalesceKey, EditorStore } from '../../state/editor-store';
-import type { OverlayBitmap } from '../../state/editor.types';
+import { quadMiddle } from '../../editor/homography';
+import { isSurfaceTrack, surfaceQuadAt } from '../../editor/surface';
+import type { CoalesceKey, EditorStore, TrackFaceBox } from '../../state/editor-store';
+import type { OverlayBitmap, TrackAim } from '../../state/editor.types';
 import { ZOOM_CORNER_CURSORS, moveZoomArea, pinchZoomArea, resizeZoomArea, zoomCornerAt, type ZoomAreaView, type ZoomCorner } from './zoom-area';
 
 /** Further than this and a press is a drag, not a tap. */
@@ -56,6 +72,142 @@ const HANDLE_EDGE_PX = 22;
  */
 const CROP_EDGE_GRAB_PX = 24;
 
+/** How close to a corner of the Track sheet's box a finger has to land to size the box by that corner. */
+const AIM_CORNER_PX = 28;
+
+/** Where the Track sheet's box is taken hold of: moved whole, or by one corner with the opposite one held. */
+export type AimGrip = 'move' | 'tl' | 'tr' | 'br' | 'bl';
+
+const AIM_CURSORS: Readonly<Record<Exclude<AimGrip, 'move'>, string>> = { tl: 'nwse-resize', br: 'nwse-resize', tr: 'nesw-resize', bl: 'nesw-resize' };
+
+/**
+ * The grip a point on the frame (`px`, `py`, pixels from its top-left) takes of the Track sheet's box: a
+ * corner within [AIM_CORNER_PX], the box itself inside it, or null off it - where a touch moves the box
+ * to the finger instead.
+ *
+ * Inside the box a corner takes only a finger nearer it than the box's middle. A box smaller than two
+ * corner targets would otherwise be all corners, with nowhere left to take hold of it and move it.
+ */
+export function aimGripAt(aim: TrackAim, px: number, py: number, frameWidth: number, frameHeight: number): AimGrip | null {
+  const x0 = (aim.cx - aim.w / 2) * frameWidth;
+  const x1 = (aim.cx + aim.w / 2) * frameWidth;
+  const y0 = (aim.cy - aim.h / 2) * frameHeight;
+  const y1 = (aim.cy + aim.h / 2) * frameHeight;
+  const inside = px >= x0 && px <= x1 && py >= y0 && py <= y1;
+  const middle = inside ? Math.hypot(px - aim.cx * frameWidth, py - aim.cy * frameHeight) : Infinity;
+  const corners: [Exclude<AimGrip, 'move'>, number, number][] = [
+    ['tl', x0, y0],
+    ['tr', x1, y0],
+    ['br', x1, y1],
+    ['bl', x0, y1],
+  ];
+  let nearest: Exclude<AimGrip, 'move'> | null = null;
+  let best = AIM_CORNER_PX;
+  for (const [grip, x, y] of corners) {
+    const d = Math.hypot(px - x, py - y);
+    if (d <= best && d < middle) {
+      best = d;
+      nearest = grip;
+    }
+  }
+  if (nearest) return nearest;
+  return inside ? 'move' : null;
+}
+
+/**
+ * The size a pinch that began at `scale0` asks for, its fingers `stretch` times as far apart as they
+ * started: held to MIN_SCALE..MAX_SCALE - widened to take in `scale0`, where a track had already drawn
+ * the layer past them, so taking hold of it never makes it jump.
+ */
+export function pinchedScale(scale0: number, stretch: number): number {
+  return clamp(scale0 * stretch, Math.min(MIN_SCALE, scale0), Math.max(MAX_SCALE, scale0));
+}
+
+/**
+ * The box `aim0` with its `grip` carried by (`dx`, `dy`), fractions of the frame: moved whole, or the
+ * one corner pulled with the opposite corner held where it is. A corner pulled past the opposite one
+ * gives a box the right way round rather than one turned inside out.
+ */
+export function gripAim(aim0: TrackAim, grip: AimGrip, dx: number, dy: number): TrackAim {
+  if (grip === 'move') return { ...aim0, cx: aim0.cx + dx, cy: aim0.cy + dy };
+  let x0 = aim0.cx - aim0.w / 2;
+  let x1 = aim0.cx + aim0.w / 2;
+  let y0 = aim0.cy - aim0.h / 2;
+  let y1 = aim0.cy + aim0.h / 2;
+  if (grip === 'tl' || grip === 'bl') x0 += dx;
+  else x1 += dx;
+  if (grip === 'tl' || grip === 'tr') y0 += dy;
+  else y1 += dy;
+  const left = Math.min(x0, x1);
+  const right = Math.max(x0, x1);
+  const top = Math.min(y0, y1);
+  const bottom = Math.max(y0, y1);
+  return { cx: (left + right) / 2, cy: (top + bottom) / 2, w: right - left, h: bottom - top };
+}
+
+/** Where four corners on a flat surface are taken hold of: one corner (0 to 3, a picture's order), or the whole quad from inside it. */
+export type SurfaceGrip = 0 | 1 | 2 | 3 | 'move';
+
+/**
+ * The grip a point on the frame (`px`, `py`, pixels from its top-left) takes of four corners (fractions of
+ * the frame, x0, y0, ...): the nearest corner within [AIM_CORNER_PX] - and nearer than the quad's middle, so a
+ * small quad still has somewhere to be moved by - the quad itself from anywhere inside it, or null off it.
+ */
+export function surfaceGripAt(corners: readonly number[], px: number, py: number, frameWidth: number, frameHeight: number): SurfaceGrip | null {
+  const points = [0, 1, 2, 3].map(k => ({ x: corners[2 * k]! * frameWidth, y: corners[2 * k + 1]! * frameHeight }));
+  let sign = 0;
+  let inside = true;
+  for (let k = 0; k < 4; k++) {
+    const a = points[k]!;
+    const b = points[(k + 1) % 4]!;
+    const s = Math.sign((b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x));
+    if (s !== 0 && sign !== 0 && s !== sign) inside = false;
+    if (s !== 0) sign = s;
+  }
+  const mid = quadMiddle(points.flatMap(p => [p.x, p.y])) ?? points[0]!;
+  const middle = inside ? Math.hypot(px - mid.x, py - mid.y) : Infinity;
+  let grip: SurfaceGrip | null = null;
+  let best = AIM_CORNER_PX;
+  points.forEach((p, k) => {
+    const d = Math.hypot(px - p.x, py - p.y);
+    if (d <= best && d < middle) {
+      best = d;
+      grip = k as SurfaceGrip;
+    }
+  });
+  if (grip !== null) return grip;
+  return inside ? 'move' : null;
+}
+
+/**
+ * Four corners `corners0` with `grip` carried by (`dx`, `dy`), fractions of the frame: the one corner moved,
+ * held to the frame - or all four, as far as the frame lets the quad go without changing its shape.
+ */
+export function gripSurface(corners0: readonly number[], grip: SurfaceGrip, dx: number, dy: number): number[] {
+  const out = corners0.slice();
+  if (grip !== 'move') {
+    out[2 * grip] = clamp(corners0[2 * grip]! + dx, 0, 1);
+    out[2 * grip + 1] = clamp(corners0[2 * grip + 1]! + dy, 0, 1);
+    return out;
+  }
+  const xs = [corners0[0]!, corners0[2]!, corners0[4]!, corners0[6]!];
+  const ys = [corners0[1]!, corners0[3]!, corners0[5]!, corners0[7]!];
+  // A quad already past an edge may still be brought back from it, never taken further.
+  const mx = clamp(dx, Math.min(0, -Math.min(...xs)), Math.max(0, 1 - Math.max(...xs)));
+  const my = clamp(dy, Math.min(0, -Math.min(...ys)), Math.max(0, 1 - Math.max(...ys)));
+  for (let k = 0; k < 4; k++) {
+    out[2 * k] = corners0[2 * k]! + mx;
+    out[2 * k + 1] = corners0[2 * k + 1]! + my;
+  }
+  return out;
+}
+
+/** Four corners grown or shrunk by `factor` about their middle: a pinch on the quad. */
+export function scaleSurface(corners0: readonly number[], factor: number): number[] {
+  const mid = quadMiddle(corners0) ?? { x: (corners0[0]! + corners0[4]!) / 2, y: (corners0[1]! + corners0[5]!) / 2 };
+  return corners0.map((v, k) => (k % 2 === 0 ? mid.x + (v - mid.x) * factor : mid.y + (v - mid.y) * factor));
+}
+
 /** Where the selection chrome may be drawn, in frame pixels - so negative left/top, past the frame. */
 export interface ChromeBounds {
   left: number;
@@ -69,6 +221,131 @@ export const TRASH_SIZE_PX = 48;
 export const TRASH_BOTTOM_PX = 20;
 /** Generous on purpose: letting go of a layer "near" the bin should throw it away. */
 const TRASH_HIT_RADIUS_PX = 40;
+
+/**
+ * How far round a thing's box a finger still lets a layer go on it, as a fraction of the frame's shorter
+ * side: the thing is under the finger, and often under the layer being dragged as well.
+ */
+const DROP_PAD = 0.08;
+
+/**
+ * A track a layer being dragged can be dropped on, to be pinned to it: its thing as it is on screen at the
+ * playhead, in fractions of the frame - the four corners of its box, the box they fit in, and its middle.
+ */
+export interface DropTarget {
+  /** The track's id - or, for a face nothing follows yet, the face's own ([TrackFaceBox.id]). */
+  trackId: string;
+  name: string;
+  /** [EditTrack.hue], which it is drawn in. */
+  hue: number;
+  /**
+   * A face nothing follows yet: letting go on it follows it, and pins the layer to the track that makes,
+   * where letting go on a track only pins. Absent for a track.
+   */
+  face?: true;
+  corners: { x: number; y: number }[];
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  cx: number;
+  cy: number;
+}
+
+/** Nothing to drop on: one empty list for every drag with nothing, rather than one each. */
+export const NO_TARGETS: readonly DropTarget[] = [];
+
+/**
+ * What a layer can be dropped on at output instant `atMs`: every track whose thing is on screen then - its
+ * footage playing there, inside the stretch it was followed over - but `following`, the track the layer
+ * follows already. In the order the tracks were made.
+ *
+ * The stretch is asked first because [trackedThingAt] answers outside it too: before and after its footage
+ * plays it holds the thing where the nearer end left it, which would light up a box over a picture that is
+ * not on screen.
+ */
+export function dropTargets(tracks: readonly EditTrack[], scene: TrackScene, atMs: number, following: string | null): DropTarget[] {
+  const out: DropTarget[] = [];
+  for (const track of tracks) {
+    if (track.id === following) continue;
+    if (!trackStretches(track, scene.manifest).some(stretch => atMs >= stretch.startMs && atMs <= stretch.endMs)) continue;
+    // A surface is lit up as its own quad, not the box round it.
+    const quad = isSurfaceTrack(track) ? surfaceQuadAt(track, null, scene, atMs) : null;
+    const middle = quad ? quadMiddle(quad.corners) : null;
+    const thing = quad && middle ? { corners: [0, 1, 2, 3].map(k => ({ x: quad.corners[2 * k]!, y: quad.corners[2 * k + 1]! })), cx: middle.x, cy: middle.y } : trackedThingAt(track, scene, atMs);
+    if (!thing) continue;
+    const xs = thing.corners.map(c => c.x);
+    const ys = thing.corners.map(c => c.y);
+    out.push({
+      trackId: track.id,
+      name: track.name,
+      hue: track.hue,
+      corners: thing.corners,
+      left: Math.min(...xs),
+      top: Math.min(...ys),
+      right: Math.max(...xs),
+      bottom: Math.max(...ys),
+      cx: thing.cx,
+      cy: thing.cy,
+    });
+  }
+  return out;
+}
+
+/**
+ * The target a finger at (`x`, `y`) - fractions of the frame, `aspect` its width over its height - lets a
+ * layer go on: one whose box the finger is inside, padded by [DROP_PAD] all round so a thing smaller than a
+ * fingertip can still be hit, and of two that overlap there the one whose middle is nearer. Null off every one.
+ */
+export function dropTargetAt(targets: readonly DropTarget[], x: number, y: number, aspect: number): DropTarget | null {
+  const k = aspect > 0 ? aspect : 1;
+  // The shorter side as fractions of the width and of the height, so the pad is as wide as it is tall.
+  const padX = DROP_PAD * Math.min(1, 1 / k);
+  const padY = DROP_PAD * Math.min(1, k);
+  let best: DropTarget | null = null;
+  let nearest = Infinity;
+  for (const target of targets) {
+    if (x < target.left - padX || x > target.right + padX || y < target.top - padY || y > target.bottom + padY) continue;
+    // In heights of the frame, so a step across weighs what a step down does.
+    const d = Math.hypot((x - target.cx) * k, y - target.cy);
+    if (d < nearest) {
+      nearest = d;
+      best = target;
+    }
+  }
+  return best;
+}
+
+/**
+ * The faces a layer being dragged can be dropped on to follow them ([EditorStore.trackFaces]), as things to
+ * drop on: each a box with "Face" over it, in `hue` - the colour the track it makes will be drawn in.
+ */
+export function faceTargets(faces: readonly TrackFaceBox[], hue: number): DropTarget[] {
+  return faces.map(face => {
+    const left = face.cx - face.w / 2;
+    const right = face.cx + face.w / 2;
+    const top = face.cy - face.h / 2;
+    const bottom = face.cy + face.h / 2;
+    return {
+      trackId: face.id,
+      name: 'Face',
+      hue,
+      face: true as const,
+      corners: [
+        { x: left, y: top },
+        { x: right, y: top },
+        { x: right, y: bottom },
+        { x: left, y: bottom },
+      ],
+      left,
+      top,
+      right,
+      bottom,
+      cx: face.cx,
+      cy: face.cy,
+    };
+  });
+}
 
 /** What the preview draws while a layer is being moved or turned. */
 export interface SnapGuides {
@@ -90,6 +367,13 @@ export interface GestureUi {
   moving: Signal<boolean>;
   trashHot: Signal<boolean>;
   guides: Signal<SnapGuides>;
+  /**
+   * What the layer being dragged can be dropped on to pin it to a track, worked out as the drag starts (see
+   * [dropTargets]). Empty the rest of the time, a clip's drag included.
+   */
+  trackTargets: Signal<readonly DropTarget[]>;
+  /** The track whose thing the finger is over, which letting go pins the layer to; null off every one. */
+  trackHot: Signal<string | null>;
   /**
    * A tap on the frame while the Focus sheet is open, at (`fx`, `fy`) - 0..1 of the frame - which the
    * preview answers with the subject under it. The sheet owns the frame then: nothing is selected,
@@ -310,6 +594,31 @@ type ZoomGesture =
   | { kind: 'spent' };
 
 /**
+ * What the fingers are doing to the Track sheet's box. A state of its own for the zoom area's reason:
+ * the box owns the frame while the sheet is open, and none of the layer machinery means anything to it.
+ * Measured from where it started, like every gesture here.
+ */
+type TrackGesture =
+  /**
+   * One finger: the box moved, or sized by a corner. Its body lifted again inside the tap slop, while a box
+   * is being aimed (`aiming`, read as the finger lands), is a tap on what is in the box: see [trackUp].
+   */
+  | { kind: 'one'; pointerId: number; x0: number; y0: number; t0: number; aim0: TrackAim; grip: AimGrip; aiming: boolean; moved: boolean }
+  /**
+   * One finger off the box, not yet a tap or a drag: lifted, or moved past the slop, it puts the box on
+   * itself. Until then the box stays where it is, because a second finger may join and make it a pinch.
+   */
+  | { kind: 'place'; pointerId: number; x0: number; y0: number; t0: number; aiming: boolean }
+  /** Two fingers anywhere on the frame: the box grows and shrinks with them about its middle. */
+  | { kind: 'pinch'; aim0: TrackAim; dist0: number }
+  /** One finger on four corners on a flat surface: one corner dragged, or the whole quad. */
+  | { kind: 'surface'; pointerId: number; x0: number; y0: number; corners0: readonly number[]; grip: SurfaceGrip }
+  /** Two fingers while four corners are put down: the quad grows and shrinks about its middle. */
+  | { kind: 'surfacePinch'; corners0: readonly number[]; dist0: number }
+  /** Finished, given up on, or a run going, while fingers are still down. */
+  | { kind: 'spent' };
+
+/**
  * What a clip gesture is doing. `rect` moves and sizes the video's rectangle ON the frame; `crop`
  * leaves the rectangle alone and moves the source UNDER it, which is what the crop sheet is for.
  * Which one is running is decided by whether that sheet is open, so one set of fingers never has
@@ -383,6 +692,10 @@ type Gesture =
       cx0: number;
       cy0: number;
       grip: ClipGrip | null;
+      /** What the layer can be dropped on to pin it to a track, worked out once as it was picked up; none for a clip. */
+      targets: readonly DropTarget[];
+      /** Whether the faces on the picture are offered to it as well ([EditorStore.offersFaces]): they land as they are found. */
+      faces: boolean;
     }
   /** Scale and rotation, from two fingers or from the corner handle's one. */
   | {
@@ -424,6 +737,8 @@ export class OverlayGestures {
   private gesture: Gesture | null = null;
   /** The zoom tool's gesture, while it has one; see [ZoomGesture]. Never set alongside [gesture]. */
   private zoomGesture: ZoomGesture | null = null;
+  /** The Track sheet's box under the fingers, while it has them; see [TrackGesture]. */
+  private trackGesture: TrackGesture | null = null;
   private pending: Pending | null = null;
   private frameRequest = 0;
   /** Set when a press on a handle was taken back by the layer under it; see [handleAt]. */
@@ -483,8 +798,11 @@ export class OverlayGestures {
       this.flush();
       this.store.endGesture(gestureLabel(gesture));
     }
+    // The bin and the things to drop on go with the drag: a preview put back on the page would draw them still up.
+    if (gesture?.kind === 'drag') this.clearDrag();
     if (this.zoomGesture) this.flush();
     this.zoomGesture = null;
+    this.trackGesture = null;
     if (this.frameRequest) cancelAnimationFrame(this.frameRequest);
     this.gesture = null;
   }
@@ -502,6 +820,11 @@ export class OverlayGestures {
     // The zoom sheet's area editor owns the frame, before any handle or layer is asked; see [zoomDown].
     if (this.zoomGesture || this.zoomTool()) {
       this.zoomDown(e);
+      return;
+    }
+    // So does the Track sheet's box; see [trackDown].
+    if (this.trackGesture || this.trackTool()) {
+      this.trackDown(e);
       return;
     }
     // So does the Focus sheet: one finger taps a subject, and nothing else on the frame moves.
@@ -552,6 +875,10 @@ export class OverlayGestures {
       this.zoomMove(e);
       return;
     }
+    if (this.trackGesture) {
+      this.trackMove(e);
+      return;
+    }
     if (this.buttonPointer?.id === e.pointerId) {
       this.buttonPointer.point = { x: e.clientX, y: e.clientY };
       return;
@@ -578,6 +905,12 @@ export class OverlayGestures {
         this.set(this.ui.moving, true);
         if (gesture.grip) this.pausePlayback();
         else this.set(this.ui.dragging, true);
+        // A layer lights up the things it can be dropped on to pin it, worked out once; see [dropTargetsFor].
+        const targets = gesture.grip ? NO_TARGETS : this.dropTargetsFor(gesture.id);
+        this.set(this.ui.trackTargets, targets);
+        // And the faces on the picture, which take a moment to find: the store has them once it has.
+        const faces = !gesture.grip && !this.trackTool() && this.store.offersFaces(gesture.id);
+        if (faces) this.store.lookForFaces();
         const drag: Gesture = {
           kind: 'drag',
           pointerId: gesture.pointerId,
@@ -587,6 +920,8 @@ export class OverlayGestures {
           cx0: gesture.cx0,
           cy0: gesture.cy0,
           grip: gesture.grip,
+          targets,
+          faces,
         };
         this.gesture = drag;
         this.moveDrag(drag, point);
@@ -607,6 +942,10 @@ export class OverlayGestures {
   private onUp(e: PointerEvent): void {
     if (this.zoomGesture) {
       this.zoomUp(e);
+      return;
+    }
+    if (this.trackGesture) {
+      this.trackUp(e);
       return;
     }
     if (this.buttonPointer?.id === e.pointerId) this.buttonPointer = null;
@@ -662,7 +1001,8 @@ export class OverlayGestures {
     const now = performance.now();
 
     if (onTransformHandle) {
-      const overlay = this.store.selectedOverlay.value;
+      const selected = this.store.selectedOverlay.value;
+      const overlay = selected ? this.store.shownOverlay(selected) : null;
       // With no layer selected the corner belongs to the CLIP, and drives the same `twist` the two
       // fingers drive - one finger swung about the rectangle's centre instead of two spread across
       // it. Everything downstream is shared: `moveTwist` sends a gesture carrying a grip to
@@ -792,7 +1132,8 @@ export class OverlayGestures {
     // The crop sheet's zoom comes first: while it is open the fingers are always the crop's, even
     // if a layer happens to be selected behind it.
     const grip = this.cropGrip() ?? (this.store.selectedOverlay.value ? null : this.selectedClipGrip());
-    const overlay = grip ? null : this.store.selectedOverlay.value;
+    const selected = grip ? null : this.store.selectedOverlay.value;
+    const overlay = selected ? this.store.shownOverlay(selected) : null;
     const pinchable = grip ? true : !!overlay && overlay.kind !== 'effect' && this.isShown(overlay);
     if (!pair || !pinchable) {
       // Nothing to pinch. A drag carries on with its finger; anything else is no longer a tap.
@@ -801,10 +1142,7 @@ export class OverlayGestures {
     }
 
     if (gesture?.kind === 'drag') {
-      this.set(this.ui.dragging, false);
-      this.set(this.ui.moving, false);
-      this.set(this.ui.trashHot, false);
-      this.setGuides(NO_GUIDES);
+      this.clearDrag();
     } else {
       this.store.beginGesture();
       this.pausePlayback();
@@ -838,9 +1176,6 @@ export class OverlayGestures {
       this.moveClipDrag(gesture.grip, gesture, point, rect);
       return;
     }
-    const x = snapToCentre(gesture.cx0 + (point.x - gesture.x0) / rect.width, rect.width);
-    const y = snapToCentre(gesture.cy0 + (point.y - gesture.y0) / rect.height, rect.height);
-
     const bin = {
       x: rect.left + rect.width / 2,
       y: rect.bottom - TRASH_BOTTOM_PX - TRASH_SIZE_PX / 2,
@@ -848,8 +1183,29 @@ export class OverlayGestures {
     const overBin = distance(point, bin) <= TRASH_HIT_RADIUS_PX;
     if (overBin && !this.ui.trashHot.value) this.store.haptic('medium');
     this.set(this.ui.trashHot, overBin);
-    // Over the bin the guides would only be noise.
-    this.setGuides(overBin ? NO_GUIDES : { x: x.snapped, y: y.snapped, rotation: null });
+
+    // The FINGER says which thing the layer is let go on, not the layer's middle: a big sticker held by its
+    // edge covers things its middle is nowhere near, and what the customer points at is under the finger.
+    const cx = gesture.cx0 + (point.x - gesture.x0) / rect.width;
+    const cy = gesture.cy0 + (point.y - gesture.y0) / rect.height;
+    // A FACE is the other way about: what goes on a face is put there by its own middle, wherever on it the
+    // finger happens to hold it, so the layer's middle says which face. A track's thing under the finger wins.
+    const hot = overBin
+      ? null
+      : ((gesture.targets.length === 0
+          ? null
+          : dropTargetAt(gesture.targets, (point.x - rect.left) / rect.width, (point.y - rect.top) / rect.height, rect.width / rect.height)?.trackId) ??
+        (gesture.faces ? this.store.trackFaceAt(cx, cy)?.id : null) ??
+        null);
+    if (hot && hot !== this.ui.trackHot.value) this.store.haptic('selection');
+    this.set(this.ui.trackHot, hot);
+
+    // Over a thing to pin to, the layer goes exactly where the finger takes it: snapped to the middle line
+    // out of sight of its guide, it would be pinned somewhere other than where it was let go.
+    const x = hot ? { value: cx, snapped: false } : snapToCentre(cx, rect.width);
+    const y = hot ? { value: cy, snapped: false } : snapToCentre(cy, rect.height);
+    // Over the bin, or over a thing to pin to, the guides would only be noise.
+    this.setGuides(overBin || hot ? NO_GUIDES : { x: x.snapped, y: y.snapped, rotation: null });
     this.queue({ kind: 'overlay', id: gesture.id, patch: { cx: round(x.value, 4), cy: round(y.value, 4) } });
   }
 
@@ -909,12 +1265,13 @@ export class OverlayGestures {
       return;
     }
 
-    const overlay = this.store.manifest.value.overlays.find(o => o.id === gesture.id);
-    if (!overlay) {
+    const found = this.store.manifest.value.overlays.find(o => o.id === gesture.id);
+    if (!found) {
       this.endTwist();
       return;
     }
-    const scale = clamp((gesture.scale0 * dist) / gesture.dist0, MIN_SCALE, MAX_SCALE);
+    const overlay = this.store.shownOverlay(found);
+    const scale = pinchedScale(gesture.scale0, dist / gesture.dist0);
     const rotation = snapRotation(gesture.rot0 + gesture.turned);
     if (Math.abs(gesture.turned) > SNAP_DEG) gesture.twisted = true;
     // An upright layer is already "on" a quarter turn. Only a twist that actually turned it, or a
@@ -977,18 +1334,28 @@ export class OverlayGestures {
       return;
     }
     const intoBin = this.ui.trashHot.value && !cancelled;
-    this.set(this.ui.dragging, false);
-    this.set(this.ui.moving, false);
-    this.set(this.ui.trashHot, false);
-    this.setGuides(NO_GUIDES);
+    // Read before the feedback is cleared, which forgets it: the track whose thing the finger let go over.
+    const pinTo = intoBin || cancelled ? null : this.ui.trackHot.value;
+    const onFace = pinTo !== null && gesture.faces && this.store.trackFaces.value.some(face => face.id === pinTo);
+    this.clearDrag();
     this.gesture = { kind: 'spent' };
     if (intoBin) {
       // The move is thrown away with the layer, so the undo step is "Delete", not "Move".
       this.store.cancelGesture();
       this.store.deleteOverlay(gesture.id);
+    } else if (pinTo && onFace) {
+      // Let go on a face: followed from here, the layer pinned to it once the run lands.
+      this.store.dropOnFace(gesture.id, pinTo);
+    } else if (pinTo) {
+      // Pinned where it was let go. The store ends the gesture, so the move and the pin are one undo step.
+      this.store.dropOnTrack(gesture.id, pinTo);
     } else {
       this.store.endGesture('Move');
+      // No face lit under it - too small to have been, or still being looked for: looked at once more, at the layer.
+      if (gesture.faces && !cancelled) void this.store.followFaceUnder(gesture.id);
     }
+    // The faces were this drag's. A run started on one has them no longer; nor has a look still reading.
+    if (gesture.faces && this.store.panel.value !== 'track') this.store.forgetFaces();
   }
 
   /* ========================================================================================= */
@@ -1131,6 +1498,203 @@ export class OverlayGestures {
     return corner ? ZOOM_CORNER_CURSORS[corner] : 'move';
   }
 
+  /* ========================================================================================= */
+  /* The Track sheet's box                                                                     */
+  /* ========================================================================================= */
+
+  /**
+   * Whether the Track sheet is open, which gives the frame to its box - on a layer or on no layer at all: a
+   * track opened from its own row, or a new one from the main row's Track tool.
+   */
+  private trackTool(): boolean {
+    return this.store.panel.value === 'track';
+  }
+
+  /**
+   * A finger landing while the Track sheet owns the frame. On the box it takes hold of it - a corner to
+   * size it, anywhere else to move it; off the box, a drag puts the box on the finger and carries it on. A
+   * TAP while a box is being aimed - a new track's, or a track's being fixed - fits the box round whatever
+   * the finger is on, on the box or off it; on a track's own box, before any fix, a tap off the box puts
+   * the box there instead, which starts one. Not on landing: a finger landing off the box may be the first
+   * of a pinch, and a second finger pinches the box's size where the box is. While a run is going the box
+   * is the run's, and while the sheet asks which track to follow there is no box: a finger changes nothing.
+   */
+  private trackDown(e: PointerEvent): void {
+    e.preventDefault();
+    if (this.gesture) this.abandon();
+    if (e.isPrimary && this.pointers.size > 0) this.endTrackTouch();
+    try {
+      this.stage.setPointerCapture(e.pointerId);
+    } catch {
+      // A pointer that is already gone cannot be captured; its up event still arrives.
+    }
+    this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const rect = this.stage.getBoundingClientRect();
+    if (this.store.trackRun.value || this.store.trackChoosing.value || !(rect.width > 0) || !(rect.height > 0)) {
+      this.trackGesture = { kind: 'spent' };
+      return;
+    }
+    // The frame held first: the box is read against the frame under the finger, and a playback carrying
+    // on underneath would leave it on one the next run does not start from.
+    this.store.holdTrackFrame();
+    // Four corners on a flat surface own the frame instead, a surface track's own among them.
+    if (this.store.surfaceAiming.value) {
+      this.surfaceDown(e, rect);
+      return;
+    }
+    if (this.pointers.size === 1) {
+      const shown = this.store.shownAim();
+      const grip = shown ? aimGripAt(shown, e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height) : null;
+      const t0 = performance.now();
+      const aiming = !this.store.trackShown.value || this.store.trackAimMoved.value;
+      this.trackGesture =
+        shown && grip
+          ? { kind: 'one', pointerId: e.pointerId, x0: e.clientX, y0: e.clientY, t0, aim0: shown, grip, aiming, moved: false }
+          : { kind: 'place', pointerId: e.pointerId, x0: e.clientX, y0: e.clientY, t0, aiming };
+      return;
+    }
+    const pair = this.firstTwo();
+    const aim = this.store.shownAim();
+    this.trackGesture = this.pointers.size === 2 && pair && aim ? { kind: 'pinch', aim0: aim, dist0: Math.max(1, distance(pair[0], pair[1])) } : { kind: 'spent' };
+  }
+
+  private trackMove(e: PointerEvent): void {
+    const point = this.pointers.get(e.pointerId);
+    const gesture = this.trackGesture;
+    if (!point || !gesture) return;
+    point.x = e.clientX;
+    point.y = e.clientY;
+    const rect = this.stage.getBoundingClientRect();
+    if (!(rect.width > 0) || !(rect.height > 0)) return;
+    if (gesture.kind === 'surface') {
+      if (gesture.pointerId !== e.pointerId) return;
+      this.store.setSurfaceAim(gripSurface(gesture.corners0, gesture.grip, (e.clientX - gesture.x0) / rect.width, (e.clientY - gesture.y0) / rect.height));
+      return;
+    }
+    if (gesture.kind === 'surfacePinch') {
+      const pair = this.firstTwo();
+      if (pair) this.store.setSurfaceAim(scaleSurface(gesture.corners0, distance(pair[0], pair[1]) / gesture.dist0));
+      return;
+    }
+    if (gesture.kind === 'place') {
+      if (gesture.pointerId !== e.pointerId || distance(point, { x: gesture.x0, y: gesture.y0 }) <= TAP_SLOP_PX) return;
+      // A drag: the box goes where the finger landed, and from there on it is carried like any box.
+      const aim = this.placeAim(gesture.x0, gesture.y0, rect);
+      this.trackGesture = aim
+        ? { kind: 'one', pointerId: e.pointerId, x0: gesture.x0, y0: gesture.y0, t0: gesture.t0, aim0: aim, grip: 'move', aiming: gesture.aiming, moved: true }
+        : { kind: 'spent' };
+      if (aim) this.store.setTrackAim(gripAim(aim, 'move', (e.clientX - gesture.x0) / rect.width, (e.clientY - gesture.y0) / rect.height));
+      return;
+    }
+    if (gesture.kind === 'one') {
+      if (gesture.pointerId !== e.pointerId) return;
+      // Carried from the first pixel, as ever - a box nudged a few pixels is a box placed - but a finger that
+      // has not left the slop can still lift as a tap.
+      if (!gesture.moved && distance(point, { x: gesture.x0, y: gesture.y0 }) > TAP_SLOP_PX) gesture.moved = true;
+      this.store.setTrackAim(gripAim(gesture.aim0, gesture.grip, (e.clientX - gesture.x0) / rect.width, (e.clientY - gesture.y0) / rect.height));
+      return;
+    }
+    if (gesture.kind === 'pinch') {
+      const pair = this.firstTwo();
+      if (!pair) return;
+      const factor = distance(pair[0], pair[1]) / gesture.dist0;
+      this.store.setTrackAim({ ...gesture.aim0, w: gesture.aim0.w * factor, h: gesture.aim0.h * factor });
+    }
+  }
+
+  private trackUp(e: PointerEvent): void {
+    if (!this.pointers.delete(e.pointerId)) return;
+    const gesture = this.trackGesture;
+    // A finger lifted without having moved: off the box it puts the box on it, and quickly enough to be a
+    // tap while a box is being aimed - anywhere but a corner, which only sizes - it fits the box round what
+    // it landed on. One the system took back is neither.
+    const own = (gesture?.kind === 'place' || gesture?.kind === 'one') && gesture.pointerId === e.pointerId && e.type !== 'pointercancel';
+    if (own && (gesture.kind === 'place' || (gesture.grip === 'move' && !gesture.moved))) {
+      const rect = this.stage.getBoundingClientRect();
+      const tapped = gesture.aiming && performance.now() - gesture.t0 < TAP_MS;
+      if (rect.width > 0 && rect.height > 0) {
+        if (tapped) this.tapAim(gesture.x0, gesture.y0, rect);
+        else if (gesture.kind === 'place') this.placeAim(gesture.x0, gesture.y0, rect);
+      }
+    }
+    // A pinch that loses a finger is over, as the zoom area's is, rather than turning into a jumpy drag.
+    if (gesture?.kind === 'pinch' || ((gesture?.kind === 'one' || gesture?.kind === 'place') && gesture.pointerId === e.pointerId)) this.trackGesture = { kind: 'spent' };
+    if (gesture?.kind === 'surfacePinch' || (gesture?.kind === 'surface' && gesture.pointerId === e.pointerId)) this.trackGesture = { kind: 'spent' };
+    if (this.pointers.size === 0) this.endTrackTouch();
+  }
+
+  /**
+   * A tap at (`x`, `y`) on the screen while a box is being aimed: on a face that is lit up the box goes round
+   * the face, on a person the people finder has lit up round them - the face first, since it is on the
+   * person - and anywhere else it is fitted round whatever is there ([EditorStore.fitTrackAimAt]), which also
+   * says when it has locked on.
+   */
+  private tapAim(x: number, y: number, rect: DOMRect): void {
+    const point = { x: (x - rect.left) / rect.width, y: (y - rect.top) / rect.height };
+    const face = this.store.trackFaceAt(point.x, point.y, true);
+    if (face) {
+      this.store.aimTrackAtFace(face, point);
+      return;
+    }
+    const person = this.store.trackPersonAt(point);
+    if (person) this.store.aimTrackAtPerson(person, point);
+    else void this.store.fitTrackAimAt(point);
+  }
+
+  /**
+   * A finger landing while four corners own the frame: on a corner it takes that corner, inside the quad the
+   * whole of it, and two fingers pinch its size. Off the quad nothing moves - a surface is put down by its
+   * corners, and a stray touch beside it must not drag one across the frame. On a surface track's own quad
+   * this starts tracking it again ([EditorStore.setSurfaceAim]).
+   */
+  private surfaceDown(e: PointerEvent, rect: DOMRect): void {
+    const corners = this.store.shownSurfaceAim();
+    if (this.pointers.size === 1) {
+      const grip = corners ? surfaceGripAt(corners, e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height) : null;
+      this.trackGesture = corners && grip !== null ? { kind: 'surface', pointerId: e.pointerId, x0: e.clientX, y0: e.clientY, corners0: corners, grip } : { kind: 'spent' };
+      if (grip !== null && grip !== 'move') this.store.haptic('selection');
+      return;
+    }
+    const pair = this.firstTwo();
+    this.trackGesture = this.pointers.size === 2 && pair && corners ? { kind: 'surfacePinch', corners0: corners, dist0: Math.max(1, distance(pair[0], pair[1])) } : { kind: 'spent' };
+  }
+
+  /** The box put with its middle at (`x`, `y`) on the screen, its size kept: a drag off it, a press held too long to be a tap, a tap on a track's own box. */
+  private placeAim(x: number, y: number, rect: DOMRect): TrackAim | null {
+    const size = this.store.shownAim() ?? { w: 0.3, h: 0.3 * this.store.frameAspect.value };
+    this.store.setTrackAim({ cx: (x - rect.left) / rect.width, cy: (y - rect.top) / rect.height, w: size.w, h: size.h });
+    this.store.haptic('selection');
+    return this.store.trackAim.value;
+  }
+
+  private endTrackTouch(): void {
+    this.pointers.clear();
+    this.trackGesture = null;
+  }
+
+  /** The mouse's cursor while the Track sheet owns the frame, or null when it does not. */
+  private trackCursor(e: PointerEvent): string | null {
+    if (!this.trackTool()) return null;
+    if (this.store.trackRun.value || this.store.trackChoosing.value) return '';
+    const gesture = this.trackGesture;
+    if (gesture?.kind === 'surface') return gesture.grip === 'move' ? 'move' : 'grabbing';
+    if (gesture?.kind === 'surfacePinch') return 'move';
+    if (this.store.surfaceAiming.value) {
+      const corners = this.store.shownSurfaceAim();
+      const rect = this.stage.getBoundingClientRect();
+      const grip = corners ? surfaceGripAt(corners, e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height) : null;
+      return grip === null ? '' : grip === 'move' ? 'move' : 'grab';
+    }
+    if (gesture?.kind === 'one') return gesture.grip === 'move' ? 'move' : AIM_CURSORS[gesture.grip];
+    if (gesture?.kind === 'pinch') return 'move';
+    if (gesture?.kind === 'place') return 'crosshair';
+    const aim = this.store.shownAim();
+    const rect = this.stage.getBoundingClientRect();
+    const grip = aim ? aimGripAt(aim, e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height) : null;
+    if (!grip) return 'crosshair';
+    return grip === 'move' ? 'move' : AIM_CURSORS[grip];
+  }
+
   private abandon(): void {
     const gesture = this.gesture;
     if (gesture?.kind === 'drag') this.endDrag(gesture, true);
@@ -1180,6 +1744,8 @@ export class OverlayGestures {
   private cursorFor(e: PointerEvent): string {
     const zoomCursor = this.zoomCursor(e);
     if (zoomCursor !== null) return zoomCursor;
+    const trackCursor = this.trackCursor(e);
+    if (trackCursor !== null) return trackCursor;
     const gesture = this.gesture;
     if (gesture) {
       // The corner handle scales and turns, so it keeps the resize arrows for the whole drag rather
@@ -1218,7 +1784,8 @@ export class OverlayGestures {
   private handleAt(e: PointerEvent): SelectionHandle | null {
     const handle = handleOf(e.target);
     if (!handle) return null;
-    const overlay = this.store.selectedOverlay.value;
+    const selected = this.store.selectedOverlay.value;
+    const overlay = selected ? this.store.shownOverlay(selected) : null;
     const bitmap = overlay ? this.store.bitmaps.value.get(overlay.id) : undefined;
     const box = overlay && bitmap ? layerBox(overlay, bitmap, this.store.outputWidth.value) : null;
     if (!overlay || !box) return handle;
@@ -1248,7 +1815,8 @@ export class OverlayGestures {
   private hitTest(px: number, py: number, rect: DOMRect): Transformable | null {
     const overlays = this.store.manifest.value.overlays;
     for (let i = overlays.length - 1; i >= 0; i--) {
-      const overlay = overlays[i];
+      // Where it is drawn now: a tracked layer is taken hold of where it has followed its thing to.
+      const overlay = this.store.shownOverlay(overlays[i]);
       if (overlay.kind === 'effect' || !this.isShown(overlay)) continue;
       const bitmap = this.store.bitmaps.value.get(overlay.id);
       const box = bitmap ? layerBox(overlay, bitmap, this.store.outputWidth.value) : null;
@@ -1369,6 +1937,34 @@ export class OverlayGestures {
     if (this.store.playing.value) this.store.pause();
   }
 
+  /**
+   * What layer `id`, picked up off the frame, can be dropped on to pin it to a track: every track whose thing
+   * is on screen at the playhead and there to be seen ([EditorStore.trackThingSeen]) but the one it follows
+   * already. Worked out once, as the drag starts, because nothing it depends on moves until the layer is let
+   * go - the press paused the post, and the drag moves the layer alone. None for an effect, which follows
+   * nothing, and none while the Track sheet has the frame.
+   */
+  private dropTargetsFor(id: string): readonly DropTarget[] {
+    const store = this.store;
+    const tracks = store.tracks.value;
+    if (tracks.length === 0 || this.trackTool()) return NO_TARGETS;
+    const overlay = store.manifest.value.overlays.find(o => o.id === id);
+    if (!overlay || overlay.kind === 'effect') return NO_TARGETS;
+    const seen = tracks.filter(track => store.trackThingSeen(track));
+    const targets = dropTargets(seen, store.trackScene.value, store.playheadMs.value, overlay.follow?.trackId ?? null);
+    return targets.length > 0 ? targets : NO_TARGETS;
+  }
+
+  /** A layer's drag over, its feedback goes: the bin, the guides, and the things to drop on. */
+  private clearDrag(): void {
+    this.set(this.ui.dragging, false);
+    this.set(this.ui.moving, false);
+    this.set(this.ui.trashHot, false);
+    this.setGuides(NO_GUIDES);
+    this.set(this.ui.trackHot, null);
+    this.set(this.ui.trackTargets, NO_TARGETS);
+  }
+
   /** Writes the target at most once a frame, however fast the pointer events come. */
   private queue(next: Pending): void {
     const prev = this.pending;
@@ -1407,7 +2003,7 @@ export class OverlayGestures {
     this.ui.guides.value = next;
   }
 
-  private set(sig: Signal<boolean>, value: boolean): void {
+  private set<T>(sig: Signal<T>, value: T): void {
     if (sig.value !== value) sig.value = value;
   }
 

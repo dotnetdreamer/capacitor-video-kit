@@ -66,6 +66,11 @@ export const PANEL_LAYOUT: Readonly<Record<EditorPanel, 'compact' | 'tall'>> = {
    * being softened or moved, a colour going in behind - the preview has to stay on screen with the sheet.
    */
   cutout: 'compact',
+  /*
+   * Compact because the thing a layer follows is boxed ON the picture, and the run is watched there:
+   * the box rides along the footage as it is read, and the result plays back on the preview.
+   */
+  track: 'compact',
   /* The keyboard sits under this one and the sheet has to clear it. */
   text: 'tall',
   /* A scrolling grid of several hundred tiles, with a search field and a category bar. */

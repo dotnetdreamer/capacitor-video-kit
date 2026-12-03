@@ -3,6 +3,7 @@ import { normaliseCutout } from './cutout';
 import { focusChangesPicture, normaliseFocus } from './focus';
 import { normaliseLayoutAnimation } from './layout-animation';
 import { normaliseOverlayAnimation } from './motion';
+import { MAX_TRACKS, normaliseEditTrack, normaliseOverlayFollow, splitLayerTrack, TRACK_HUES } from './overlay-track';
 import { normaliseSoundEffectSettings, soundEffectPreset } from './sound-effects';
 import { normaliseTransition, transitionSpans } from './transitions';
 
@@ -20,7 +21,7 @@ import { normaliseTransition, transitionSpans } from './transitions';
  * preview and for the render, by the same rasteriser, which is what keeps the two identical.
  */
 
-export const MANIFEST_VERSION = 20;
+export const MANIFEST_VERSION = 21;
 
 /** How a clip's picture is fitted into the rectangle it is drawn in. */
 export type EditFit = 'contain' | 'cover';
@@ -331,6 +332,171 @@ export interface OverlayCommon {
    * preset does to its opacity: a leak that pops in fades in, and one that breathes breathes.
    */
   animation?: OverlayAnimation;
+  /**
+   * The track the layer is pinned to, and moves with: a name over a runner, a heart on a dog. Absent is
+   * a layer that stays where it was put, which is every layer of every manifest written before version
+   * 20, and absent is what [toComposeSpec] turns into a layer whose `motion` is its animation alone.
+   *
+   * Never on an effect, which covers the frame. With one, `cx`, `cy`, `scale` and `rotationDeg` are
+   * where the layer was drawn at the follow's [TrackPin] - the last place the customer put it, its size
+   * there `scale` times the pin's [TrackPin.grow] - and the track's path says where it goes from there; a
+   * build that does not know tracks draws it still, at that place.
+   */
+  follow?: OverlayFollow;
+  /**
+   * The layer is drawn BEHIND the people in the picture: a title the dancers pass in front of. Absent is a
+   * layer over the picture, which is every layer of every manifest written before it existed, and absent is
+   * what [toComposeSpec] turns into a layer with no `behind` on the wire, byte for byte the spec it was.
+   *
+   * Never on an effect, which covers the frame. Where the people are comes from Focus's people finder
+   * ([EditorMediaHost.findSubjects]) on the footage under the layer, and the render is handed it as the
+   * post's matte (`people-matte.ts`); an engine that cannot draw one draws the layer on top, as before.
+   */
+  behind?: true;
+}
+
+/**
+ * How a layer follows a track ([EditManifest.tracks]): which one, where it sits against the thing, and
+ * whether it grows and turns with it. Any number of layers may follow one track, each in its own way.
+ */
+export interface OverlayFollow {
+  /** The [EditTrack.id] followed. */
+  trackId: string;
+  /** Where the layer sits against the thing. */
+  pin: TrackPin;
+  /** The layer grows and shrinks with the thing. Absent keeps it its own size. */
+  scaleWith?: true;
+  /** The layer turns with the thing. Absent keeps it at its own angle. */
+  turnWith?: true;
+  /**
+   * The layer is drawn ON the track's flat surface ([EditTrack.corners]), in perspective: a photo on a
+   * phone's screen, a name on a sign. Its rectangle is kept in the surface's own plane, fixed where the
+   * layer is drawn at the [pin] - its `cx`, `cy`, `scale` and `rotationDeg` there are against the surface as
+   * it would look seen square on - and every instant's quad is that rectangle through the surface's
+   * homography then. A photo on a surface is cut to the surface's shape. Absent, or on a track with no
+   * corners, is a layer that follows the thing flat, as every follow did before. A build that does not
+   * know surfaces draws the layer flat over the surface, moving with it.
+   */
+  onSurface?: true;
+}
+
+/**
+ * Something in the footage, followed: a layer of its own on the timeline, which text, stickers and photos
+ * are pinned to ([OverlayFollow]). Its path is where the thing's middle was in every frame the tracker
+ * read, how big it was and how far it had turned, and how sure the tracker was of each.
+ *
+ * Kept in the footage's own terms - SOURCE milliseconds of the file, fractions of its oriented frame -
+ * rather than in the post's, so whatever follows stays on the thing however the clip is later trimmed,
+ * cut, slowed, cropped, laid out or zoomed into: each of those moves the footage, and the path moves with
+ * it. Every segment over the same file shares the path, so a cut through the middle of a tracked clip
+ * leaves its followers following across the cut.
+ *
+ * The path is the tracker's answer - carried along where the thing was hidden - smoothed only when it is
+ * drawn ([smooth]), so the smoothing can be changed without tracking again.
+ */
+export interface EditTrack {
+  /** Unique among the post's tracks; what a follow names. */
+  id: string;
+  /** What the customer calls it: "Track 1" until it is renamed. */
+  name: string;
+  /** Which of the track colours (`0 .. TRACK_HUES - 1`) its row, its box and its followers' marks are drawn in. */
+  hue: number;
+  /** The segment the thing was found in: an [EditClip.id] on any video layer. */
+  clipId: string;
+  /** That segment's source, by the host's key. */
+  clipKey: string;
+  /** The oriented source's width over its height: the shape the fractions below are fractions of. */
+  aspect: number;
+  /** The thing's box where [scale] is 1, as fractions of the source's width and height. */
+  box: { w: number; h: number };
+  /** SOURCE ms of the file, strictly increasing: one per frame the tracker read. */
+  atMs: number[];
+  /** Where the thing's middle was, 0..1 of the oriented source's width and height, top-left origin. */
+  x: number[];
+  y: number[];
+  /** How big it was against the frame the box was drawn on. */
+  scale: number[];
+  /** How far it had turned, clockwise degrees against that frame, unwrapped. */
+  turn: number[];
+  /**
+   * Where the tracker could not see the thing, as SOURCE ms pairs `[from, to, from, to, ...]`: the path
+   * there is where the thing was carried along to, from how it was moving when it was last seen. Absent
+   * is seen throughout.
+   */
+  lost?: number[];
+  /**
+   * How sure the tracker was of each sample, 0..100, one per [atMs]: under `UNSURE_BELOW` the timeline
+   * draws the stretch amber, a spot to check. Absent is sure throughout, which is every track from before
+   * version 21.
+   */
+  sure?: number[];
+  /** How much the path is smoothed when it is drawn, 0..1. Absent is `DEFAULT_TRACK_SMOOTH`. */
+  smooth?: number;
+  /**
+   * Where the path was mended - tracked again from a frame where it had slipped - in time order. Absent
+   * is a path from one run.
+   */
+  seams?: TrackSeam[];
+  /**
+   * A look the track puts on its own footage, following the thing: the thing blurred, or everything but the
+   * thing dimmed or greyed. Absent is none. Drawn by the same Focus engine a segment's own [EditClip.focus]
+   * uses, from a mask made off the track, so a segment with a Focus of its own shows that instead.
+   */
+  look?: TrackLook;
+  /**
+   * A FLAT SURFACE's four corners at every sample, eight numbers each - x0, y0, x1, y1, x2, y2, x3, y3 for
+   * its top-left, top-right, bottom-right and bottom-left - as fractions of the oriented source, aligned with
+   * [atMs] exactly as [sure] is. The surface's middle, size and turn are [x], [y], [scale] and [turn] as for
+   * any track, so whatever follows it flat still does. Absent is a track of a thing, not a surface. A
+   * surface is tracked again whole rather than mended: a mend drops its corners.
+   */
+  corners?: number[];
+}
+
+/** The kinds of [TrackLook], in the order the tools offer them. */
+export const TRACK_LOOKS = ['blur', 'spotlight', 'pop'] as const;
+
+/**
+ * A look that follows a track ([EditTrack.look]). `blur` softens the thing itself - a face or a number plate
+ * hidden; `spotlight` dims everything but the thing; `pop` greys everything but the thing, which keeps its
+ * colour. [amount] is how strong, 0..1, never 0 (no look is no key).
+ */
+export interface TrackLook {
+  kind: (typeof TRACK_LOOKS)[number];
+  amount: number;
+}
+
+/**
+ * A mend in a path. From [atMs] on, the samples are a later run's; before it, the earlier one's - and the
+ * earlier part is smoothed with [then], the samples that followed it before the mend, never with the
+ * later run's. So a mend moves nothing before it, at any smoothing: what is drawn there is what was.
+ */
+export interface TrackSeam {
+  /** SOURCE ms of the later run's first sample. */
+  atMs: number;
+  /**
+   * The path as it went on from [atMs] before the mend, as far as smoothing reaches (`3 * MAX_SMOOTH_MS`),
+   * channel for channel as the track's own. Empty where the earlier path ended there.
+   */
+  then: { atMs: number[]; x: number[]; y: number[]; scale: number[]; turn: number[] };
+}
+
+/**
+ * A following layer against the thing: at SOURCE time [atMs], the layer's centre was ([dx], [dy]) from the
+ * thing's middle, in fractions of the source's width and height, and the layer's own `rotationDeg` and
+ * `scale` - times [grow] - are what it was drawn at then. Elsewhere that offset grows and turns with the
+ * thing when the layer does.
+ */
+export interface TrackPin {
+  atMs: number;
+  dx: number;
+  dy: number;
+  /**
+   * How much bigger than its own `scale` the layer was drawn at [atMs]: where growing with the thing had
+   * drawn it past the sizes a customer can pick (`MIN_SCALE`..`MAX_SCALE`), which its own `scale` is held
+   * to. Absent is 1.
+   */
+  grow?: number;
 }
 
 /**
@@ -581,6 +747,57 @@ export interface EditZoom {
    * side and the second of its before side.
    */
   chain?: boolean | 'in' | 'out';
+  /**
+   * The track this zoom follows, and how close: the camera keeps the thing in frame for the whole
+   * window instead of holding one area, and the ramps move between the whole frame and wherever the
+   * thing is. Absent is a zoom on one area, which is every zoom written before this existed.
+   *
+   * `cx`, `cy` and `scale` stay meaningful beside it: they are what the zoom plays where it cannot
+   * follow - its track taken off the post, or a build that does not know following - so they hold a
+   * still view of the thing that stands on its own. See [ZoomFollow].
+   */
+  follow?: ZoomFollow;
+}
+
+/**
+ * How close a following zoom ([EditZoom.follow]) frames its thing, in the order the zoom sheet offers
+ * them:
+ *  - `fill`: just close enough to hide the bars of a picture that does not fill the frame, so a wide
+ *    shot in a tall post becomes a tall window panning across it. The whole frame where the picture
+ *    already fills it.
+ *  - `mid`: the thing's box about 45% of the frame's height.
+ *  - `close`: about 70%.
+ * Neither of the last two goes wider than `fill` or past [MAX_ZOOM_SCALE].
+ */
+export type ZoomFraming = 'fill' | 'mid' | 'close';
+
+/** Every [ZoomFraming], in the order the zoom sheet offers them. The first is what an unknown one is read as. */
+export const ZOOM_FRAMINGS: readonly ZoomFraming[] = ['fill', 'mid', 'close'];
+
+/** A zoom following a track ([EditZoom.follow]). */
+export interface ZoomFollow {
+  /** The [EditTrack.id] followed. A track the post does not have is a zoom that holds its own area. */
+  trackId: string;
+  framing: ZoomFraming;
+  /**
+   * The least level the camera frames its thing at, over 1 and at most [MAX_ZOOM_SCALE]: a punch-in that
+   * follows. Every framing is held at least this close - `fill` too, which on a picture that fills its
+   * frame is otherwise the whole frame and no camera at all - so a template's shot of somebody who already
+   * fills it still leans in and moves with them, where a framing alone would stand still. Absent is each
+   * framing's own level, which is every follow the editor makes: the zoom sheet offers the framings and
+   * nothing under them, and picking one there writes a follow without this, since a level the sheet cannot
+   * show would make its framings mean something other than they say.
+   */
+  minScale?: number;
+  /**
+   * The most the camera closes in on its thing, over 1: a framing that would frame it closer stops here. A thing
+   * taken for far smaller than it is - a stray "person" a few cells high that a segmenter found in a van - would
+   * otherwise send `close` to [MAX_ZOOM_SCALE], where phone footage is mush. Never under [minScale]: a cap below
+   * the floor is raised to it, which holds the camera at the floor, the one level both allow. And never under the
+   * level that fills the frame with the picture, which always wins, so no bar ever shows for it. Absent is each
+   * framing's own level, and picking a framing in the zoom sheet drops it, as it does [minScale].
+   */
+  maxScale?: number;
 }
 
 /** Every [ZoomEase], in the order a picker offers them; the first is the default. */
@@ -715,6 +932,13 @@ export interface EditManifest {
   originalMuted: boolean;
   /** Bottom to top: a later layer is drawn over an earlier one, in the preview and in the render. */
   overlays: EditOverlay[];
+  /**
+   * The things in the footage the Track tool has followed, in the order they were made: layers of their
+   * own, which overlays follow by [OverlayFollow.trackId]. They draw nothing themselves. Absent is none,
+   * which is every manifest written before version 21 and every post nobody has tracked in, and what
+   * [toComposeSpec] never reads: a following layer goes on the wire as its motion keys. At most `MAX_TRACKS`.
+   */
+  tracks?: EditTrack[];
   music: EditMusic | null;
   /** Absent in older drafts, which continue to use the single `music` field. */
   audioTracks?: EditAudioTrack[];
@@ -1933,6 +2157,17 @@ export function emptyManifest(): EditManifest {
  * [ImageOverlay.cutout], and nothing is written into an older manifest: a version-19 segment or photo
  * has none, which is the footage as it is. Bumped because an older build reading a version-20 draft
  * shows every cut-out clip and photo with its background back.
+ *
+ * Version 20 to version 21 adds tracks, each a layer of its own: [EditManifest.tracks], followed by any
+ * number of layers through [OverlayCommon.follow]. Nothing is written into an older manifest: a layer
+ * of one has no `follow`, which is a layer that stays where it was put, and [toComposeSpec] sends it
+ * with the motion it always had. Bumped because an older build reading a version-21 draft finds no track
+ * on any layer and leaves every one of them standing where it was last put.
+ *
+ * Builds of the tracking work from before it met the cutout wrote "20" as well, for a layer that carried
+ * a `track` of its own, and none of them was released. Such a layer is read all the same, whatever
+ * version its manifest says: its `track` becomes a track of the post's ("Track 1", "Track 2", in layer
+ * order) that the layer follows, pinned exactly as it was, so the draft plays back unchanged.
  */
 export function normaliseManifest(input: unknown): EditManifest {
   const raw = (input ?? {}) as Record<string, any>;
@@ -1965,6 +2200,28 @@ export function normaliseManifest(input: unknown): EditManifest {
     .filter((track: EditVideoTrack) => track.clips.length > 0)
     .slice(0, MAX_VIDEO_TRACKS - 1);
 
+  // Tracks before the layers that follow them, since a version-20 layer's own track becomes one of these.
+  const tracks: EditTrack[] = [];
+  const trackIds = new Set<string>();
+  for (const value of Array.isArray(raw['tracks']) ? raw['tracks'] : []) {
+    const track = normaliseEditTrack(value);
+    if (!track || trackIds.has(track.id) || tracks.length >= MAX_TRACKS) continue;
+    trackIds.add(track.id);
+    tracks.push(track);
+  }
+  const followOf = (o: any): OverlayFollow | undefined => {
+    const follow = normaliseOverlayFollow(o.follow);
+    if (follow) return follow;
+    if (!o.track || tracks.length >= MAX_TRACKS) return undefined;
+    let id = `trk-${String(o.id)}`;
+    for (let k = 2; trackIds.has(id); k++) id = `trk-${String(o.id)}-${k}`;
+    const split = splitLayerTrack(o.track, id, `Track ${tracks.length + 1}`, tracks.length % TRACK_HUES);
+    if (!split) return undefined;
+    trackIds.add(id);
+    tracks.push(split.track);
+    return split.follow;
+  };
+
   const overlays: EditOverlay[] = Array.isArray(raw['overlays'])
     ? raw['overlays'].map((o: any): EditOverlay => {
         const common: OverlayCommon = {
@@ -1981,6 +2238,11 @@ export function normaliseManifest(input: unknown): EditManifest {
         // and an animation whose every move this version does not know reads as none.
         const animation = normaliseOverlayAnimation(o.animation);
         if (animation) common.animation = animation;
+        // The same for following a track, which an effect - covering the frame - never does.
+        const follow = o.kind === 'effect' ? undefined : followOf(o);
+        if (follow) common.follow = follow;
+        // And for standing behind the people, by the same rule: only a real `true`, and never an effect.
+        if (o.behind === true && o.kind !== 'effect') common.behind = true;
         switch (o.kind) {
           case 'sticker':
             return { ...common, kind: 'sticker', emoji: o.emoji ?? null, assetId: o.assetId ?? null };
@@ -2155,7 +2417,9 @@ export function normaliseManifest(input: unknown): EditManifest {
      */
     fit: raw['fit'] === 'cover' ? 'cover' : 'contain',
     originalMuted: !!raw['originalMuted'],
-    overlays,
+    // A follow of a track the post does not have is a layer that stands where it was put.
+    overlays: overlays.map(overlay => (overlay.follow && !trackIds.has(overlay.follow.trackId) ? withoutFollow(overlay) : overlay)),
+    ...(tracks.length > 0 ? { tracks } : {}),
     music,
     ...(audioTracks.length > 0 ? { audioTracks } : {}),
     ...(audioEffects.length > 0 ? { audioEffects } : {}),
@@ -2167,6 +2431,11 @@ export function normaliseManifest(input: unknown): EditManifest {
     output: normaliseOutput(raw['output']),
     ...(background ? { background } : {}),
   };
+}
+
+function withoutFollow<T extends EditOverlay>(overlay: T): T {
+  const { follow: _follow, ...rest } = overlay;
+  return rest as T;
 }
 
 /**
@@ -2330,6 +2599,9 @@ export function isUntouched(manifest: EditManifest, durations: ReadonlyMap<strin
   // On a clip that fills the frame it shows nowhere, and the file is the picture exactly.
   if (manifest.background && manifest.fit === 'contain' && !fillsFrame(sourceAspect, manifest.output)) return false;
   if (manifest.overlays.length > 0) return false;
+  // A track's look changes the picture as a Focus does - a face blurred is the one edit that must never be
+  // posted as the file on disk. A track with no look draws nothing, and changes nothing.
+  if (manifest.tracks?.some(track => track.look)) return false;
   if (manifest.music || manifest.audioTracks?.some(track => track.clips.length > 0) || manifest.voiceovers.length > 0) return false;
   // [zoomWindow] is the same test the compiled camera makes, so a zoom the render would show is
   // never lost by posting the file as it is - and one parked past the end costs no re-encode.
@@ -2388,7 +2660,8 @@ function num(value: unknown, fallback: number): number {
  *
  * `rampOutMs` is kept only when it is a number, and `chain` only when it is `false`, `'in'` or `'out'`:
  * an absent key is the old zoom exactly, and a `chain: true` would be a second way of writing the
- * default that a patch comparing fields would read as a change.
+ * default that a patch comparing fields would read as a change. `follow` is kept when it names a track
+ * ([normaliseZoomFollow]), whether or not the post has that track: the zoom then holds its own area.
  */
 export function normaliseZoom(zoom: EditZoom): EditZoom {
   const scale = clamp(round4(num(zoom.scale, DEFAULT_ZOOM_SCALE)), MIN_STORED_ZOOM_SCALE, MAX_ZOOM_SCALE);
@@ -2409,7 +2682,47 @@ export function normaliseZoom(zoom: EditZoom): EditZoom {
     out.rampOutMs = Math.round(clamp(zoom.rampOutMs, 0, MAX_STORED_ZOOM_RAMP_MS));
   }
   if (zoom.chain === false || zoom.chain === 'in' || zoom.chain === 'out') out.chain = zoom.chain;
+  const follow = normaliseZoomFollow(zoom.follow);
+  if (follow) out.follow = follow;
   return out;
+}
+
+/**
+ * A zoom's follow as the model keeps it, or undefined for none: a track named by a string that is not
+ * empty, and a framing this version knows. An unknown framing is read as `fill`, the widest, rather
+ * than dropped, so the zoom still follows its thing. `minScale` and `maxScale` are each kept only when
+ * they are a finite number over 1 at four decimals, as a zoom's own scale is, held to [MAX_ZOOM_SCALE]:
+ * 1 or under says nothing a framing does not, which is the key absent. A `maxScale` under the `minScale`
+ * is raised to it. The very object comes back when it is already in shape, so a patch that did not touch
+ * it is no change at all (the fields are compared by identity).
+ */
+export function normaliseZoomFollow(value: unknown): ZoomFollow | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const raw = value as Record<string, unknown>;
+  const trackId = raw['trackId'];
+  if (typeof trackId !== 'string' || !trackId) return undefined;
+  const known = ZOOM_FRAMINGS.find(framing => framing === raw['framing']);
+  const minScale = followLevel(raw['minScale']);
+  const most = followLevel(raw['maxScale']);
+  const maxScale = most !== undefined && minScale !== undefined ? Math.max(most, minScale) : most;
+  const keys = 2 + (minScale === undefined ? 0 : 1) + (maxScale === undefined ? 0 : 1);
+  if (known && Object.keys(raw).length === keys && raw['minScale'] === minScale && raw['maxScale'] === maxScale) return value as ZoomFollow;
+  const follow: ZoomFollow = { trackId, framing: known ?? ZOOM_FRAMINGS[0] };
+  if (minScale !== undefined) follow.minScale = minScale;
+  if (maxScale !== undefined) follow.maxScale = maxScale;
+  return follow;
+}
+
+/** [ZoomFollow.minScale] or [ZoomFollow.maxScale] as the model keeps it, or undefined for none. */
+function followLevel(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
+  const level = round4(value);
+  return level > 1 ? Math.min(MAX_ZOOM_SCALE, level) : undefined;
+}
+
+/** Whether two follows are the same track at the same framing, floor and cap; two absent ones are. */
+export function sameZoomFollow(a: ZoomFollow | undefined, b: ZoomFollow | undefined): boolean {
+  return a === b || (!!a && !!b && a.trackId === b.trackId && a.framing === b.framing && a.minScale === b.minScale && a.maxScale === b.maxScale);
 }
 
 /**

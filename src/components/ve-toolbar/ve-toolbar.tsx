@@ -3,12 +3,13 @@ import { Component, Element, Host, Prop } from '@stencil/core';
 
 import type { EditorContext } from '../../bridge/editor-context';
 import { SignalWatcher } from '../../bridge/signal-watcher';
-import { MAX_LAYERS, musicMovedTo } from '../../editor';
+import { MAX_LAYERS, MAX_TRACKS, TRACK_LOOKS, musicMovedTo, weakSpots } from '../../editor';
 import type { EditorIconName } from '../../icons/icons';
 import type { EditorPanel } from '../../state/editor.types';
+import { TRACK_LOOK_NAMES } from '../ve-track-sheet/look-names';
 
 /** Which set of tools the bottom row is showing. */
-export type ToolbarRowKind = 'root' | 'text' | 'clip' | 'layer' | 'zoom' | 'music' | 'audio' | 'voice' | 'audioEffect';
+export type ToolbarRowKind = 'root' | 'text' | 'clip' | 'layer' | 'track' | 'zoom' | 'music' | 'audio' | 'voice' | 'audioEffect';
 
 /** One tile in the row. Built fresh whenever what the row depends on changes. */
 export interface ToolTile {
@@ -30,6 +31,12 @@ export interface ToolTile {
   pressed?: boolean;
   /** For an on/off tool (Loop): its state. Undefined for tools that are not toggles. */
   toggled?: boolean;
+  /**
+   * For one of a set of tools only one of which is on at a time (a track's looks): whether this one is. Drawn
+   * as a toggled tile is, but its state is in its NAME - "Blur, on" - and never `aria-pressed`, which would
+   * make it a toggle button, whose name Android's WebView drops.
+   */
+  on?: boolean;
   /** For a tool that opens a menu: whether the menu is open. Undefined for every other tool. */
   expanded?: boolean;
 }
@@ -102,6 +109,8 @@ export class VeToolbar {
 
   private readonly clipSelected = computed(() => !!this.ctx.store.selectedClip.value);
   private readonly layerKind = computed(() => this.ctx.store.selectedOverlay.value?.kind ?? null);
+  /** Whether the selected layer is behind the people in the picture: Behind people's state, in its name. */
+  private readonly layerBehind = computed(() => this.ctx.store.selectedOverlay.value?.behind === true);
   private readonly voiceSelected = computed(() => !!this.ctx.store.selectedVoice.value);
   private readonly audioSelected = computed(() => !!this.ctx.store.selectedAudio.value);
   private readonly audioLoops = computed(() => !!this.ctx.store.selectedAudio.value?.loop);
@@ -112,6 +121,20 @@ export class VeToolbar {
   private readonly zoomSelected = computed(() => !!this.ctx.store.selectedZoom.value);
   /** A boolean for the reason [zoomSelected] is one: a drag of the layer rewrites it every frame. */
   private readonly audioEffectSelected = computed(() => !!this.ctx.store.selectedAudioEffect.value);
+  /**
+   * A boolean for the reason [zoomSelected] is one: the row changes when what is selected does, and
+   * the track itself is a new object after every change made to it - a fix, a rename, its smoothing.
+   */
+  private readonly trackSelected = computed(() => !!this.ctx.store.selectedTrack.value);
+  /** The selected track's look, by kind: which of Blur, Spotlight and Colour pop is on. A string for the reason [trackSelected] is a boolean. */
+  private readonly trackLook = computed(() => this.ctx.store.selectedTrack.value?.look?.kind ?? null);
+  /** The selected track is sure the whole way, so Fix has no spot to go to: dimmed, and a tap says so. */
+  private readonly trackAllSure = computed(() => {
+    const track = this.ctx.store.selectedTrack.value;
+    return !!track && weakSpots(track).length === 0;
+  });
+  /** The post has as many tracks as it keeps: the root row's Track is dimmed, and a tap says why. */
+  private readonly tracksFull = computed(() => this.ctx.store.tracks.value.length >= MAX_TRACKS);
   private readonly lastClip = computed(() => this.ctx.store.manifest.value.clips.length <= 1);
   /** The SELECTED segment's fit, or the post's when nothing is selected - what a tap will change. */
   private readonly fitContain = computed(() => this.ctx.store.clipFit(this.ctx.store.selectedClip.value) === 'contain');
@@ -144,6 +167,7 @@ export class VeToolbar {
   private readonly rowKind = computed<ToolbarRowKind>(() => {
     if (this.clipSelected.value) return 'clip';
     if (this.layerKind.value) return 'layer';
+    if (this.trackSelected.value) return 'track';
     if (this.zoomSelected.value) return 'zoom';
     if (this.audioEffectSelected.value) return 'audioEffect';
     if (this.ctx.store.musicSelected.value) return 'music';
@@ -422,6 +446,8 @@ export class VeToolbar {
         return this.clipRow();
       case 'layer':
         return this.layerRow();
+      case 'track':
+        return this.trackRow();
       case 'zoom':
         return this.zoomRow();
       case 'music':
@@ -505,6 +531,17 @@ export class VeToolbar {
           icon: 'happy-outline',
           disabled: full,
           run: () => this.openLayerPanel('stickers'),
+        },
+        // After the layers a track carries: a text, a sticker or a photo pinned to something in the
+        // footage rides along with it. A new track, aimed on the frame at the playhead; the post's own
+        // tracks are rows of the timeline, and a tap on one brings up its tools here. Dimmed at the
+        // most tracks a post keeps, where the store says so.
+        {
+          id: 'track',
+          label: 'Track',
+          icon: 'track-outline',
+          disabled: this.tracksFull.value,
+          run: () => store.openNewTrack(),
         },
         { id: 'filters', label: 'Filters', icon: 'color-filter-outline', run: () => store.openPanel('filters') },
         { id: 'adjust', label: 'Adjust', icon: 'options-outline', run: () => store.openPanel('adjust') },
@@ -760,6 +797,25 @@ export class VeToolbar {
     // the tools that make the layer what it is and ahead of the ones that move it in time or in the
     // stack, where CapCut keeps it.
     tiles.push({ id: 'animation', label: 'Animation', icon: 'animation-outline', run: () => store.openAnimation() });
+    // Beside the other tool that moves a layer: pinned to something in the footage, it moves with it.
+    // Never on an effect, which covers the frame and has nothing to be pinned by.
+    if (!isEffect) tiles.push({ id: 'track', label: 'Track', icon: 'track-outline', run: () => store.openTrack() });
+    // Beside it, the other tool that is about the footage under the layer: the people in it walk in front. Only
+    // where the export draws that and the platform can find them, and never on an effect. "Behind people, on"
+    // says it is; a tap on it then brings the layer back over the picture.
+    if (!isEffect && store.canPutBehind.value) {
+      tiles.push({
+        id: 'behind',
+        label: 'Behind people',
+        icon: 'people-outline',
+        on: this.layerBehind.value,
+        // Read at tap time, as the track tiles are, so a tap never acts on a row a frame out of date.
+        run: () => {
+          const overlay = store.selectedOverlay.value;
+          if (overlay) store.setLayerBehind(overlay.id, overlay.behind !== true);
+        },
+      });
+    }
     // The move tools call the store even when they are dimmed: it answers "Already on top".
     tiles.push(
       {
@@ -828,6 +884,74 @@ export class VeToolbar {
 
     const label = kind === 'text' ? 'Text layer tools' : kind === 'sticker' ? 'Sticker tools' : kind === 'image' ? 'Overlay tools' : 'Effect tools';
     return { kind: 'layer', label, collapse: this.deselect(`Close ${label.toLowerCase()}`), tiles };
+  }
+
+  /**
+   * The tools for a selected track: something in the footage, followed, which is a layer of its own on
+   * the timeline. The first three add a text, a sticker or a photo through the very tools the root row
+   * adds them with, and the layer lands on the thing, pinned to it. The next three put a look on the
+   * thing - Blur, Spotlight, Colour pop, one at a time - and a tap on the one that is on takes it off. The
+   * rest look after the track: Fix goes to its next spot worth a second look, Smooth and Rename open its
+   * sheet - Rename with its name ready to type over - and Remove takes it off the post, every layer that
+   * followed it left standing where it is.
+   *
+   * The track's id is read at tap time, as a zoom's is, for the reason [zoomSelected] gives.
+   */
+  private trackRow(): ToolRow {
+    const store = this.ctx.store;
+    const full = store.layersFull.value;
+    const withTrack = (act: (id: string) => void) => () => {
+      const track = store.selectedTrack.value;
+      if (track) act(track.id);
+    };
+    return {
+      kind: 'track',
+      label: 'Track tools',
+      collapse: this.deselect('Close track tools'),
+      tiles: [
+        // Dimmed at the layer cap, as Add text and Stickers are, and the tool each opens says why.
+        { id: 'pin-text', label: 'Pin text', icon: 'text-outline', disabled: full, run: this.pinNew(() => store.startNewText()) },
+        { id: 'pin-sticker', label: 'Pin sticker', icon: 'happy-outline', disabled: full, run: this.pinNew(() => this.openLayerPanel('stickers')) },
+        { id: 'pin-photo', label: 'Pin photo', icon: 'image-outline', disabled: full, run: this.pinNew(() => void this.ctx.media.pickPhoto()) },
+        // Which look is on is read at tap time as well, so a tap never acts on a row a frame out of date.
+        ...TRACK_LOOKS.map(kind => ({
+          id: `look-${kind}`,
+          label: TRACK_LOOK_NAMES[kind].label,
+          icon: TRACK_LOOK_NAMES[kind].icon,
+          on: this.trackLook.value === kind,
+          run: withTrack(id => {
+            const putOn = store.selectedTrack.value?.look?.kind !== kind;
+            store.setTrackLook(id, putOn ? kind : null);
+            // A look put on where the segment's own Focus wins shows nowhere there: said, or the tap reads as broken.
+            if (putOn && store.focusWinsOverLook(id)) store.showToast('Focus on this clip wins over the look');
+          }),
+        })),
+        // A camera that keeps the thing in frame: a zoom of its own, made or - "Follow cam, on" - opened.
+        // Left out where the host offers no zoom, unless the post already has one following this track.
+        ...(store.host.editing.zoom || store.followCamOn.value
+          ? [{ id: 'follow-cam', label: 'Follow cam', icon: 'videocam-outline' as const, on: store.followCamOn.value, run: withTrack(id => store.followCam(id)) }]
+          : []),
+        {
+          id: 'fix',
+          label: 'Fix',
+          icon: 'build-outline',
+          // Sure the whole way, the track has no spot to go to, and the store says so on a tap.
+          disabled: this.trackAllSure.value,
+          run: withTrack(id => store.fixNextSpot(id)),
+        },
+        { id: 'smooth', label: 'Smooth', icon: 'smooth-outline', run: withTrack(id => store.openTrackSheet(id)) },
+        {
+          id: 'rename',
+          label: 'Rename',
+          icon: 'pencil-outline',
+          run: withTrack(id => {
+            store.openTrackSheet(id);
+            store.trackRenaming.value = true;
+          }),
+        },
+        { id: 'delete', label: 'Remove', icon: 'trash-outline', run: withTrack(id => store.deleteTrack(id)) },
+      ],
+    };
   }
 
   /**
@@ -1027,6 +1151,24 @@ export class VeToolbar {
   }
 
   /**
+   * Pin text, Pin sticker and Pin photo: `open` is the tool the root row adds that kind of layer with,
+   * and the next layer added lands on the selected track's thing, pinned to it.
+   *
+   * The pin is set only when there is room for a layer. At the cap the tool says why and adds nothing,
+   * and a pin set anyway would wait out its time for the next layer added from anywhere - the root
+   * row's Stickers among them - and catch it once a layer had gone.
+   */
+  private pinNew(open: () => void): () => void {
+    return () => {
+      const store = this.ctx.store;
+      const track = store.selectedTrack.value;
+      if (!track) return;
+      if (!store.layersFull.value) store.pinNextTo(track.id);
+      open();
+    };
+  }
+
+  /**
    * The Layout tool. With a second video already on the frame it opens the sheet; without one there
    * is nothing to arrange yet, so it asks for that video first and opens the sheet on what comes
    * back. The media layer checks both caps before the picker opens and says which one bit.
@@ -1107,7 +1249,7 @@ export class VeToolbar {
                       'tile': true,
                       'tile--dim': !!tile.disabled,
                       'tile--pressed': !!tile.pressed,
-                      'tile--on': !!tile.toggled,
+                      'tile--on': !!tile.toggled || !!tile.on,
                     }}
                     // Strings on purpose: the vdom drops an attribute whose value is boolean false,
                     // and a toggle with no `aria-pressed` at all is announced as a plain button.
@@ -1116,10 +1258,11 @@ export class VeToolbar {
                     aria-haspopup={tile.expanded === undefined ? null : 'menu'}
                     aria-expanded={tile.expanded === undefined ? null : String(tile.expanded)}
                     // Only ever on a tile that neither toggles nor opens a menu: `soonTile` gives a
-                    // tile no `toggled` and no `expanded`. An `aria-label` BESIDE `aria-pressed` or
-                    // `aria-haspopup` is not the name on Android's WebView (see `.sheet__hidden-name`
-                    // in sheet-common.css), which is why Loop and Sound are named by their own words.
-                    aria-label={tile.soon ? `${tile.label}, coming soon` : null}
+                    // tile no `toggled` and no `expanded`, and a tile that is `on` has neither either.
+                    // An `aria-label` BESIDE `aria-pressed` or `aria-haspopup` is not the name on
+                    // Android's WebView (see `.sheet__hidden-name` in sheet-common.css), which is why
+                    // Loop and Sound are named by their own words.
+                    aria-label={tile.soon ? `${tile.label}, coming soon` : tile.on ? `${tile.label}, on` : null}
                     onClick={() => this.tap(tile)}
                   >
                     <ve-icon class="tile__icon" name={tile.icon}></ve-icon>
