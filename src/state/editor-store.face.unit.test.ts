@@ -1507,6 +1507,96 @@ describe('EditorStore, a layer put on a face', { timeout: TEST_MS }, () => {
     expect(store.toast.value?.text).toBe('Face not followed. Try another frame');
   });
 
+  /** A box's run under way in the video on top, which is the picture under the box while the layer between is taken to cover it. */
+  async function runOnTop(overlays: EditOverlay[] = []): Promise<ReturnType<typeof footage>> {
+    loadUnderTwo(inBars(clip('c', 6000)), overlays);
+    store.noteSourceShape('c', FILLS);
+    const top = topFootage();
+    boxOnTheFace();
+    void store.startTracking();
+    await until(() => top.read() > 6);
+    expect(store.trackRun.value?.clipId).toBe('b');
+    return top;
+  }
+
+  it('keeps nothing of a box followed in the video on top once a layer says its shape again, where the customer has moved along the post meanwhile, and says so', async () => {
+    await runOnTop();
+    // The layer's element says the shape its frames are: it does not reach the box, and the clip underneath
+    // is the picture there. And the customer moves along the post while the run is still going.
+    store.noteSourceShape('c', 720 / 1280);
+    store.seek(2000);
+    await until(() => !store.trackRun.value);
+    expect(store.manifest.value.tracks).toBeUndefined();
+    // Not followed again from where the playhead is now: the box is on another frame there.
+    expect(made.read()).toBe(0);
+    expect(store.toast.value?.text).toBe('Not tracked. Try again');
+  });
+
+  it('keeps nothing of a run stopped on the video on top, once a layer has said its shape again and the customer has moved along the post', async () => {
+    await runOnTop();
+    store.noteSourceShape('c', 720 / 1280);
+    store.seek(2000);
+    store.stopTracking();
+    expect(store.trackRun.value).toBeNull();
+    expect(store.manifest.value.tracks).toBeUndefined();
+  });
+
+  it('keeps nothing of a box followed in the video on top once a layer says its shape again, where a sticker has been moved on the post meanwhile', async () => {
+    await runOnTop([sticker({ cx: 0.2, cy: 0.8 })]);
+    store.noteSourceShape('c', 720 / 1280);
+    // The post is another one for it, and the frame the box was put on is the one the run is asked of still.
+    store.beginGesture();
+    store.preview(m => ({ ...m, overlays: m.overlays.map(o => (o.id === 's' ? { ...o, cx: 0.25 } : o)) }));
+    store.endGesture('Move');
+    await until(() => !store.trackRun.value);
+    expect(layer().cx).toBe(0.25);
+    expect(store.manifest.value.tracks).toBeUndefined();
+    expect(store.toast.value?.text).toBe('Not tracked. Try again');
+  });
+
+  it('asks a run that is landing about the frame it started on, where the layer that came to cover the box is not on screen where the playhead has got to', async () => {
+    // The layer between is over by three seconds: past it the clip underneath is most of what shows, whatever shape the layer is.
+    loadUnderTwo(inBars(clip('c', 3000)), []);
+    // It does not reach the box, so the clip is the picture there, and the box is followed in the clip.
+    store.noteSourceShape('c', 720 / 1280);
+    boxOnTheFace();
+    void store.startTracking();
+    await until(() => made.read() > 6);
+    expect(store.trackRun.value?.clipId).toBe('a');
+    // It says a shape that fills its rectangle: on the frame the box was put on, the video on top is most of what shows under it.
+    store.noteSourceShape('c', FILLS);
+    store.seek(4000);
+    await until(() => !store.trackRun.value);
+    expect(store.manifest.value.tracks).toBeUndefined();
+    expect(store.toast.value?.text).toBe('Not tracked. Try again');
+  });
+
+  it('keeps a box followed in the video on top where the customer has moved along the post and nothing has said another shape', async () => {
+    await runOnTop();
+    store.seek(2000);
+    await until(() => !store.trackRun.value);
+    expect(store.tracks.value).toHaveLength(1);
+    expect(store.tracks.value[0]!.clipId).toBe('b');
+  });
+
+  it('keeps nothing of a face followed in the video on top once a picture says its shape again, where the customer has moved along the post meanwhile, and says so', async () => {
+    loadUnderTwo(inBars({ ...clip('p', 6000), image: true }), [sticker({ cx: 0.2, cy: 0.8 })]);
+    store.noteSourceShape('p', FILLS);
+    const top = topFootage();
+    await faces();
+    store.select({ kind: 'overlay', id: 's' });
+    store.beginGesture();
+    store.preview(m => ({ ...m, overlays: m.overlays.map(o => (o.id === 's' ? { ...o, cx: 0.5, cy: 0.38 } : o)) }));
+    expect(store.dropOnFace('s', store.trackFaces.value[0]!.id)).toBe(true);
+    await until(() => top.read() > 6);
+    store.noteSourceShape('p', 720 / 1280);
+    store.seek(2000);
+    await until(() => !store.trackRun.value);
+    expect(store.manifest.value.tracks).toBeUndefined();
+    expect(layer().follow).toBeUndefined();
+    expect(store.toast.value?.text).toBe('Face not followed. Try another frame');
+  });
+
   it('keeps nothing of a box put where a layer nothing can measure may or may not reach, says so, and follows the box once the layer has said its shape', async () => {
     loadUnderTwo(inBars(clip('c', 6000)), []);
     const top = topFootage();

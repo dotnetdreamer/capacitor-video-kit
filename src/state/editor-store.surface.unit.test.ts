@@ -247,6 +247,25 @@ describe('EditorStore flat surfaces', () => {
     expect(store.tracks.value[0]!.clipId).toBe('a');
   });
 
+  it('keeps nothing of corners followed in the video on top once a layer says its shape again, where the customer has moved along the post meanwhile, and says so', async () => {
+    cornersUnderTwo();
+    store.noteSourceShape('c', FILLS);
+    void store.startTracking();
+    await until(() => made.read() > 6);
+    expect(store.trackRun.value?.clipId).toBe('b');
+    const read = made.read();
+    store.noteSourceShape('c', 720 / 1280);
+    store.seek(2500);
+    await until(() => !store.trackRun.value);
+    expect(store.manifest.value.tracks).toBeUndefined();
+    expect(store.toast.value?.text).toBe('Not tracked. Try again');
+    // Not followed again from where the playhead is now: nothing more is read once the run is over.
+    const after = made.read();
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(made.read()).toBe(after);
+    expect(after).toBeGreaterThan(read);
+  });
+
   it('keeps nothing of corners put where a layer nothing can measure may or may not reach, says so, and follows them once the layer has said its shape', async () => {
     cornersUnderTwo();
     await store.startTracking();

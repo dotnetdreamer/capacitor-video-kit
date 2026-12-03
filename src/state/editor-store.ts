@@ -401,6 +401,21 @@ interface FramePoint {
 }
 
 /**
+ * The frame a question about the picture is asked of ([EditorStore.footageUnder]): the post it is a frame
+ * of, and the videos to be seen on it, bottom to top.
+ *
+ * Left out, it is the frame at the playhead, which is the frame a caller means only for as long as the
+ * playhead and the post are where they were when it read its instant. A run outlives that: the customer
+ * moves along the post, or moves a layer, while it is going. It is asked of the frame it started on all
+ * the same - asked of whatever was under the playhead by then, it was asked about another picture, and
+ * asked nothing at all it kept a track on a video that had stopped being the picture under the box.
+ */
+interface PictureFrame {
+  m: EditManifest;
+  layers: readonly PreviewVideoLayer[];
+}
+
+/**
  * A picture's size the right way up, as the page's own image decoder reads it: null where the page has no
  * decoder that says when it is done, where the file will not load, and where it has not within a few seconds.
  */
@@ -4010,22 +4025,28 @@ export class EditorStore {
     const trackId = fixing?.id ?? null;
     const overlayId = overlay?.id ?? null;
     // What the run stands on: the point of the frame at which this clip has to be the picture - the middle
-    // of a box, and for a face where the face was found - for as long as the picture is the one it started
-    // on. It is asked when the run starts, again once everything drawn over that point has been measured,
-    // and again before anything is kept, since any of it can say what shape it is while the run is going.
+    // of a box, and for a face where the face was found. It is asked when the run starts, again once
+    // everything drawn over that point has been measured, and again before anything is kept, since any of
+    // it can say what shape it is while the run is going.
     const claim = face ? (seen ? { cx: seen.x, cy: seen.y, w: 0, h: 0 } : null) : aim;
-    const picked = (): boolean => !claim || this.footageUnder(claim, at)?.clip.id === clip.id;
+    // The frame the box was put on. The run is asked of this one to the end, wherever the playhead gets to
+    // and whatever is done to the post while it is going ([PictureFrame]).
+    const frame: PictureFrame = { m, layers: this.seenLayers.value };
+    const picked = (): boolean => !claim || this.footageUnder(claim, at, undefined, frame)?.clip.id === clip.id;
     // The picture there, and for good: nothing drawn there that has yet to say its shape could make it another ([unsettled]).
-    const holds = (): boolean => picked() && !(claim && this.unsettled(claim, at));
+    const holds = (): boolean => picked() && !(claim && this.unsettled(claim, at, frame));
     const still = (): boolean => this.playheadMs.value === at && this.manifest.value === m;
     // The run turns out to be on a video that is not the picture there: nothing of it is kept. A box is
     // followed again, in the video that is - one a tap put round a face being a box like any other by then -
     // and a face that was picked is followed as that face or not at all. Where which video is the picture
-    // there cannot be told yet, nothing is followed again either: it would be no surer the second time.
+    // there cannot be told yet, nothing is followed again either: it would be no surer the second time. Nor
+    // once the post has moved on from the frame the box was put on: the box is on another picture by then,
+    // and a run started from there would follow whatever that one has under it.
     const elsewhere = (): void => {
-      const open = !!claim && this.unsettled(claim, at);
-      if (fixing || expect.face || open) {
-        this.showToast(expect.face ? 'Face not followed. Try another frame' : open ? 'Not tracked. Try again' : 'Put the box on the tracked video');
+      const open = !!claim && this.unsettled(claim, at, frame);
+      const gone = !still();
+      if (fixing || expect.face || open || gone) {
+        this.showToast(expect.face ? 'Face not followed. Try another frame' : open || gone ? 'Not tracked. Try again' : 'Put the box on the tracked video');
         this.haptic('warning');
         return;
       }
@@ -4033,9 +4054,11 @@ export class EditorStore {
       void this.startTracking();
     };
     const land = (found: TrackRunResult, reveal: boolean): void => {
-      // Asked only where the picture is still the one the run started on: a run lands wherever the playhead
-      // has got to, and what is under the box on another picture says nothing about this one.
-      if (still() && !holds()) {
+      // Asked wherever the playhead has got to, of the frame the run started on: a run lands all the same,
+      // and what it lands is a track of the video that was under the box there. Asked only while the
+      // playhead stood on that frame, a run the customer had moved on from kept its track on a video that
+      // had said, meanwhile, that it was not the picture under the box.
+      if (!holds()) {
         // Stopped, or the sheet shut: the customer is done, and nothing is started behind them.
         if (reveal) elsewhere();
         return;
@@ -4071,7 +4094,7 @@ export class EditorStore {
     // picture there: this run is then on the wrong one, and gives way - or is dropped, where the post has
     // moved on while they were measured.
     if (claim) {
-      await this.measureOver(claim, at);
+      await this.measureOver(claim, at, frame);
       if (this.trackSession !== session) return;
     }
     let aspect = fixing?.aspect ?? this.sourceShapes.value.get(clip.clipKey) ?? 0;
@@ -4588,11 +4611,20 @@ export class EditorStore {
     this.trackLive.value = null;
   }
 
+  /** The last scene [sceneOf] made of a post that is not the one in hand: a run asks about the post it started on many times over. */
+  private sceneMade: TrackScene | null = null;
+
   /** The parts of `m` a following layer is drawn through. */
   private sceneOf(m: EditManifest): TrackScene {
     if (m === this.manifest.value) return this.trackScene.value;
+    if (this.sceneMade?.manifest === m) return this.sceneMade;
     const layout = compileLayoutMotions(m);
-    return { manifest: m, camera: compileCamera(m.zooms ?? [], totalDurationMs(m), { manifest: m, layout }), layout };
+    return (this.sceneMade = { manifest: m, camera: compileCamera(m.zooms ?? [], totalDurationMs(m), { manifest: m, layout }), layout });
+  }
+
+  /** The frame at the playhead, to ask about the picture on ([PictureFrame]). */
+  private frameShown(): PictureFrame {
+    return { m: this.manifest.value, layers: this.seenLayers.value };
   }
 
   /** A box to start from: a square a thumb wide, round where the layer is drawn at `outputMs`. */
@@ -4625,19 +4657,27 @@ export class EditorStore {
    *
    * `away` names clips to leave out, as if they drew nothing there: how [unsettled] asks what the answer
    * would be were something that has not said its shape not to reach the point after all.
+   *
+   * `on` is the frame it is asked of ([PictureFrame]), the one at the playhead unless a caller hands in the
+   * one it means: `outputMs` says where each video is drawn, and the frame says which videos there are.
    */
-  private footageUnder(aim: TrackAim, outputMs: number, away?: ReadonlySet<string>): { clip: EditClip; laneStart: number; slot: TimelineSlot } | null {
-    const m = this.manifest.value;
+  private footageUnder(
+    aim: TrackAim,
+    outputMs: number,
+    away?: ReadonlySet<string>,
+    on: PictureFrame = this.frameShown(),
+  ): { clip: EditClip; laneStart: number; slot: TimelineSlot } | null {
+    const m = on.m;
     // Only what can be seen: a layer that draws nothing is not what a box on the frame is put on.
-    const layers = [...this.seenLayers.value].reverse();
+    const layers = [...on.layers].reverse();
     let most: { clip: EditClip; laneStart: number; slot: TimelineSlot } | null = null;
     let share = 0;
     // How much of what is under the layers looked at so far shows through them.
     let through = 1;
     for (const layer of layers) {
       const clip = findClip(m, layer.clipId);
-      if (!clip || away?.has(clip.id) || !this.drawnOver(clip, aim, outputMs)) continue;
-      const place = this.placeOf(layer);
+      if (!clip || away?.has(clip.id) || !this.drawnOver(clip, aim, outputMs, m)) continue;
+      const place = this.placeOf(layer, m);
       if (!place) continue;
       const opacity = Math.min(1, Math.max(0, layer.opacity));
       if (through * opacity > share) {
@@ -4662,22 +4702,22 @@ export class EditorStore {
    * this way trust the pick once the video has been measured, or know it for wrong ([pickedStill]): no
    * video that covers a point is missed.
    */
-  private drawnOver(clip: EditClip, aim: TrackAim, outputMs: number): boolean {
-    const scene = this.trackScene.value;
-    const output = this.manifest.value.output;
+  private drawnOver(clip: EditClip, aim: TrackAim, outputMs: number, m: EditManifest = this.manifest.value): boolean {
+    const scene = this.sceneOf(m);
+    const output = m.output;
     let aspect = this.sourceShapes.value.get(clip.clipKey) ?? 0;
     if (!(aspect > 0)) {
       const rect = layoutRectAt(scene.layout, clip, outputMs) ?? WHOLE_FRAME;
       const crop = clip.crop ?? WHOLE_FRAME;
       aspect = ((rect.w * output.width) / (rect.h * output.height)) * (crop.h / crop.w);
     }
-    return this.drawnAs(clip, aim, outputMs, aspect);
+    return this.drawnAs(clip, aim, outputMs, aspect, m);
   }
 
-  /** Whether `clip` would draw anything at the middle of `aim` at `outputMs` were its picture `aspect` wide for its height. */
-  private drawnAs(clip: EditClip, aim: TrackAim, outputMs: number, aspect: number): boolean {
-    const output = this.manifest.value.output;
-    return !!trackedFootage({ clipId: clip.id, clipKey: clip.clipKey, aspect }, this.trackScene.value, outputMs)?.map.toSource(aim.cx * output.width, aim.cy * output.height);
+  /** Whether `clip` would draw anything at the middle of `aim` at `outputMs` of post `m` were its picture `aspect` wide for its height. */
+  private drawnAs(clip: EditClip, aim: TrackAim, outputMs: number, aspect: number, m: EditManifest = this.manifest.value): boolean {
+    const output = m.output;
+    return !!trackedFootage({ clipId: clip.id, clipKey: clip.clipKey, aspect }, this.sceneOf(m), outputMs)?.map.toSource(aim.cx * output.width, aim.cy * output.height);
   }
 
   /**
@@ -4700,22 +4740,22 @@ export class EditorStore {
    * there when the layer under it said, later, that it never reached the box - and nothing can ask a track
    * that has landed again. So nothing lands, and no face is offered, on an answer that can still change.
    */
-  private unsettled(aim: TrackAim, outputMs: number): boolean {
+  private unsettled(aim: TrackAim, outputMs: number, on: PictureFrame = this.frameShown()): boolean {
     const shapes = this.sourceShapes.value;
-    const m = this.manifest.value;
+    const m = on.m;
     const open: string[] = [];
-    for (const layer of this.seenLayers.value) {
+    for (const layer of on.layers) {
       const clip = findClip(m, layer.clipId);
-      if (!clip || (shapes.get(clip.clipKey) ?? 0) > 0 || !this.drawnOver(clip, aim, outputMs)) continue;
-      if (!SHAPE_EXTREMES.every(aspect => this.drawnAs(clip, aim, outputMs, aspect))) open.push(clip.id);
+      if (!clip || (shapes.get(clip.clipKey) ?? 0) > 0 || !this.drawnOver(clip, aim, outputMs, m)) continue;
+      if (!SHAPE_EXTREMES.every(aspect => this.drawnAs(clip, aim, outputMs, aspect, m))) open.push(clip.id);
     }
     if (open.length === 0) return false;
     // Every way they could turn out is asked, which doubles with each: past a few it is not taken for settled.
     if (open.length > MAX_UNSETTLED) return true;
-    const answer = this.footageUnder(aim, outputMs)?.clip.id;
+    const answer = this.footageUnder(aim, outputMs, undefined, on)?.clip.id;
     for (let bits = 1; bits < 1 << open.length; bits++) {
       const away = new Set(open.filter((_, i) => (bits & (1 << i)) !== 0));
-      if (this.footageUnder(aim, outputMs, away)?.clip.id !== answer) return true;
+      if (this.footageUnder(aim, outputMs, away, on)?.clip.id !== answer) return true;
     }
     return false;
   }
@@ -4744,11 +4784,11 @@ export class EditorStore {
    * saved its track there. So whoever is about to act on the answer has them all measured first and asks
    * once they are, and asks again after anything it has waited for ([pickedStill]).
    */
-  private async measureOver(aim: TrackAim, at: number): Promise<void> {
-    const m = this.manifest.value;
-    for (const layer of this.seenLayers.value) {
+  private async measureOver(aim: TrackAim, at: number, on: PictureFrame = this.frameShown()): Promise<void> {
+    const m = on.m;
+    for (const layer of on.layers) {
       const clip = findClip(m, layer.clipId);
-      if (clip && !((this.sourceShapes.value.get(clip.clipKey) ?? 0) > 0) && this.drawnOver(clip, aim, at)) await this.measure(clip);
+      if (clip && !((this.sourceShapes.value.get(clip.clipKey) ?? 0) > 0) && this.drawnOver(clip, aim, at, m)) await this.measure(clip);
     }
   }
 
@@ -4763,9 +4803,8 @@ export class EditorStore {
     return layer ? this.placeOf(layer) : null;
   }
 
-  /** The clip a layer of [previewLayers] shows, with the segment's place on its lane: null where the post no longer has it. */
-  private placeOf(layer: PreviewVideoLayer): { clip: EditClip; laneStart: number; slot: TimelineSlot } | null {
-    const m = this.manifest.value;
+  /** The clip a layer of [previewLayers] shows, with the segment's place on its lane in post `m`: null where the post no longer has it. */
+  private placeOf(layer: PreviewVideoLayer, m: EditManifest = this.manifest.value): { clip: EditClip; laneStart: number; slot: TimelineSlot } | null {
     const clip = findClip(m, layer.clipId);
     const lane = layer.trackId === null ? { clips: m.clips, startMs: 0 } : m.videoTracks.find(t => t.id === layer.trackId);
     const slot = clip && lane ? timelineSlots({ clips: lane.clips }).find(s => s.clip.id === clip.id) : undefined;
@@ -4976,17 +5015,22 @@ export class EditorStore {
     // What the run stands on, as a box's run does ([startTracking]): this clip the picture at the middle of
     // the corners, asked as it starts, once all that is drawn there has been measured, and before it lands.
     const claim = { cx: middle.x, cy: middle.y, w: 0, h: 0 };
-    const picked = (): boolean => this.footageUnder(claim, at)?.clip.id === clip.id;
-    const holds = (): boolean => picked() && !this.unsettled(claim, at);
+    // Asked of the frame the corners were put on, to the end ([PictureFrame]).
+    const frame: PictureFrame = { m, layers: this.seenLayers.value };
+    const picked = (): boolean => this.footageUnder(claim, at, undefined, frame)?.clip.id === clip.id;
+    const holds = (): boolean => picked() && !this.unsettled(claim, at, frame);
     const still = (): boolean => this.playheadMs.value === at && this.manifest.value === m;
     const elsewhere = (): void => {
-      const open = this.unsettled(claim, at);
-      if (!again && !open) return void this.startSurfaceTracking();
-      this.showToast(open ? 'Not tracked. Try again' : 'Put the corners on the tracked video');
+      const open = this.unsettled(claim, at, frame);
+      // Followed again only from the frame the corners were put on, as a box is.
+      const gone = !still();
+      if (!again && !open && !gone) return void this.startSurfaceTracking();
+      this.showToast(open || gone ? 'Not tracked. Try again' : 'Put the corners on the tracked video');
       this.haptic('warning');
     };
     const land = (found: SurfaceRunResult, reveal: boolean): void => {
-      if (still() && !holds()) {
+      // Wherever the playhead has got to, as a box's run is asked.
+      if (!holds()) {
         if (reveal) elsewhere();
         return;
       }
@@ -5018,7 +5062,7 @@ export class EditorStore {
     // As a box's run does ([startTracking]): taken for the video under the corners with whatever was known of
     // the shapes of all that is drawn there, and started again on what is under them where, measured, they
     // turn out to be on a bar beside its picture or under something that does not reach them after all.
-    await this.measureOver(claim, at);
+    await this.measureOver(claim, at, frame);
     if (this.trackSession !== session) return;
     let aspect = again?.aspect ?? this.sourceShapes.value.get(clip.clipKey) ?? 0;
     if (!(aspect > 0) && !clip.image && uri) {

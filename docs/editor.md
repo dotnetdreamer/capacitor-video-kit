@@ -288,15 +288,28 @@ second, that took the frame that begins at 33 ms for the one that begins at noug
 every paused seek the moment its frame began (1200 ms for a seek to 1233, nought for a seek to 16, in
 all ten clips tried), and so does Safari on the iOS 26.5 simulator in the four tried, so only the
 rounding of a clock is given up. The one frame that begins after the
-moment asked for and is still its frame is the first the footage has, asked for from before it; the
-element says where its footage begins. Taken BACK a frame, as at the end of the footage, only a frame
-that began after the place it was taken to is the one owed.
+moment asked for and is still its frame is the first the footage has, asked for from before it. It is
+known by beginning WHERE the footage begins, and the element is taken at its word for where that is
+only at the start of the file: what it says is where the first stretch it has loaded begins, and that
+is the footage's own beginning only where it is within 0.15 s of nought. A stretch loaded from further
+in - a seek into the middle, the start let go of - has frames before it all the same. Taken for the
+beginning wherever it lay just past the moment asked for, it let through any frame that began between
+the two: the neighbour of the frame owed, at 1233 ms with the stretch beginning at 1250, and at 16 ms
+with it beginning at 50. What that leaves is an element that says its footage begins, within 0.15 s of
+nought, exactly where a frame that is not its first begins: nothing an element says tells that from
+footage that does begin there. Taken BACK a frame, as at the end of the footage, only a frame that
+began after the place it was taken to is the one owed.
 
 A seek made further on while the frame of the seek before it is still owed does not take that frame
 for its own. It can come out late, after the newer seek, and it began by the earlier place, so by the
 newer one too. It is the frame of the newer place only where no other frame begins in between, which
 nothing says; so it is not taken on the first asking, and the frame that is the newer place's, or the
-way off and back, answers instead.
+way off and back, answers instead. That holds for every earlier seek whose frame has not come, not the
+last alone. Sent to one second, back to half a second and on to a little past one, with no frame out
+all the while, the late frame is the first place's: it began after the place before this one, which
+was all that used to be remembered, and inside what a frame of the newest place is held to. So every
+such place is carried along, through the way off and back as well, until a frame is taken for the one
+owed or the wait is given up.
 
 What is still let through: a frame that began up to 0.15 s BEFORE the moment asked for is taken for the
 frame of that moment, since slow footage has frames that long. So a seek to a moment less than that
@@ -414,9 +427,19 @@ shape at any moment: after a frame has been read as well as before it, and by a 
 keeps anything. A look that had asked before its frame was read, and not after, saved its track on the
 video on top when the layer under it said its shape during the read. A run that finds itself on a video
 that is no longer the picture keeps nothing: a box is followed again in the video that is, and a face
-that was picked is followed as that face or not at all, and the customer is told. A run is held to the
-point it was started on - the middle of its box, and for a face where the face was found - only while
-the picture is the one it started on.
+that was picked is followed as that face or not at all, and the customer is told.
+
+**A run is asked about the frame it started on, wherever the playhead has got to.** It is held to the
+point it was started on - the middle of its box, and for a face where the face was found - on that
+frame, to the end: the post as it was and the videos that were to be seen on it are kept with the run
+(`PictureFrame`), and the question is put to them. The question used to read the layers under the
+playhead, so it was only asked while the playhead stood where the run began. A run the customer had
+moved along the post from, or moved a sticker during, was asked nothing, and kept its track on a video
+that had said meanwhile that it was not the picture under the box; asked of the layers under the
+playhead instead, it would have been asked about another picture. Once the post has moved on nothing is
+followed again from there, since the box is on another picture by then: nothing is kept, and the
+customer is told "Not tracked. Try again". A run that was stopped keeps nothing either, and says
+nothing.
 
 **Nothing is kept on an answer that can still change.** Something that would not be measured can say
 its shape after a run has landed, when there is nobody left to ask again: a track saved on the video on

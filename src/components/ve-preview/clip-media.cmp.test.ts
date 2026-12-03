@@ -635,6 +635,60 @@ describe('ClipMedia, a paused seek and its frame', () => {
     expect(video.seeks.map(seconds => +seconds.toFixed(2))).toEqual([0, 0.04, 0.08, 0.04]);
   });
 
+  /** Sent a little past one second, where the frame that began at one second is on, then back to half a second, and no frame out for either. */
+  function owedTwo(): void {
+    video.currentTime = 3;
+    video.seeks.length = 0;
+    media.currentTime = 1.01;
+    video.land();
+    media.currentTime = 0.5;
+    video.land();
+  }
+
+  it('does not take the frame a seek two back was still owed for the frame of a seek made further on, where the seek between went back', () => {
+    owedTwo();
+    media.currentTime = 1.12;
+    // The frame of the first place comes out now, two seeks late. It began after the place before this one
+    // and inside what a frame of this one is held to, and it is not this one's all the same.
+    video.show(1);
+    expect(video.waiting).toBe(1);
+    video.land();
+    const told = landed;
+    video.show(1.1);
+    expect(landed).toBe(told + 1);
+    vi.advanceTimersByTime(5000);
+    expect(video.seeks).toEqual([1.01, 0.5, 1.12]);
+  });
+
+  it('does not take that frame for a seek made while the element is a frame off for the seek between', () => {
+    owedTwo();
+    // No frame of half a second: a frame off, on the way back...
+    vi.advanceTimersByTime(400);
+    expect(video.seeks).toEqual([1.01, 0.5, 0.54]);
+    // ...when it is sent on.
+    media.currentTime = 1.12;
+    video.show(1);
+    expect(video.waiting).toBe(1);
+    video.land();
+    const told = landed;
+    video.show(1.1);
+    expect(landed).toBe(told + 1);
+  });
+
+  it('does not take that frame for a seek made once the element is back from a frame off, with still no frame out', () => {
+    owedTwo();
+    vi.advanceTimersByTime(400);
+    video.land();
+    expect(video.seeks).toEqual([1.01, 0.5, 0.54, 0.5]);
+    media.currentTime = 1.12;
+    video.show(1);
+    expect(video.waiting).toBe(1);
+    video.land();
+    const told = landed;
+    video.show(1.1);
+    expect(landed).toBe(told + 1);
+  });
+
   it('takes the first frame the footage has for a moment before it, and no frame after that one', () => {
     // Footage that begins 23 ms after its clock's nought, sent to nought: its first frame is what is on.
     video.begins = 0.023;
@@ -648,6 +702,39 @@ describe('ClipMedia, a paused seek and its frame', () => {
     video.land();
     vi.advanceTimersByTime(5000);
     expect(video.seeks).toEqual([0]);
+  });
+
+  it('takes a frame for the first the footage has only where it begins where the footage does', () => {
+    // Said to begin 50 ms in, and sent to 16 ms, taken off and back. The frame that began at 33 ms is on its
+    // way out from where it was taken to: it began before the footage is said to, so it is not its first.
+    video.begins = 0.05;
+    takenOff(0.016);
+    video.land();
+    video.show(0.0333);
+    expect(video.waiting).toBe(1);
+    video.land();
+    const told = landed;
+    video.show(0.05);
+    expect(landed).toBe(told + 1);
+  });
+
+  it('does not take a stretch loaded from further in for where the footage begins', () => {
+    // Loaded from 1250 ms on - sent into the middle, the start let go of - and sent to 1220 ms, where the
+    // frame that began at 1200 is on.
+    video.begins = 1.25;
+    video.currentTime = 3;
+    video.seeks.length = 0;
+    media.currentTime = 1.22;
+    // The frame a frame further on, on its way out from where the element was: it began after the moment
+    // asked for, and before the stretch does, the first of nothing.
+    video.show(1.2333);
+    expect(video.waiting).toBe(1);
+    video.land();
+    const told = landed;
+    video.show(1.2);
+    expect(landed).toBe(told + 1);
+    vi.advanceTimersByTime(5000);
+    expect(video.seeks).toEqual([1.22]);
   });
 
   it('does not take the frame it was taken back to, at the end of its footage, for the frame of where it was sent', () => {

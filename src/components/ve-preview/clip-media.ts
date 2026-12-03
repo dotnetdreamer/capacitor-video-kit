@@ -104,15 +104,23 @@ const SHOWN_ROUND_S = 0.001;
  * so nothing is given up by holding a frame to it but the rounding of a clock.
  *
  * The one frame that begins after the moment asked for and is still its frame is the first the footage
- * has, asked for from before it: nothing begins sooner. So the moment a frame is held to is `seconds`, or
- * `first` where that is a little later.
+ * has, asked for from before it: nothing begins sooner. It is known by beginning WHERE the footage does,
+ * and not by beginning no later than that. `first` is where the first stretch the element has loaded
+ * begins, which is where its footage begins only at the start of the file: so only where that is a little
+ * after nought. Further in, it is a stretch loaded for a seek into the middle, or what is left once the
+ * start has been let go of, and the frames before it are there all the same. Taken for the footage's
+ * first moment wherever it lay just past the moment asked for, it let through any frame that began
+ * between the two - the neighbour of the frame owed, at 1233 ms with the stretch beginning at 1250, and at
+ * 16 ms with it beginning at 50, the very frame the rule above keeps out.
  *
  * Taken back instead of further on, as it is at the end of the footage, the frame it was taken to began
  * by then, and the one owed after it wherever the two are not one frame.
  */
 function isFrameOf(at: number, seconds: number, first: number, from: number | undefined): boolean {
-  const asked = first > seconds && first - seconds <= SHOWN_BEHIND_S ? first : seconds;
-  if (at > asked + SHOWN_ROUND_S || at < seconds - SHOWN_BEHIND_S) return false;
+  if (at > seconds + SHOWN_ROUND_S) {
+    // Began after the moment asked for: its frame only as the first the footage has.
+    if (!(first > seconds && first <= SHOWN_BEHIND_S && Math.abs(at - first) <= SHOWN_ROUND_S)) return false;
+  } else if (at < seconds - SHOWN_BEHIND_S) return false;
   return from === undefined || from > seconds || at > from + SHOWN_ROUND_S;
 }
 
@@ -365,9 +373,18 @@ export class ClipMedia extends EventTarget {
   private owedAt: number | null = null;
 
   /**
+   * Where it was sent before that, each time it was sent on while the frame of the place before had still
+   * not come. Any of those frames may yet come out, late, and not only the last of them ([owe]). Emptied
+   * with [owedAt]: when a frame is taken for the one owed, which says everything before it is done with,
+   * and when the wait is given up.
+   */
+  private owedBefore: readonly number[] = [];
+
+  /**
    * Set while the element is a frame off where it was sent, on its way there and back ([owe]): `seconds`
    * where it was sent, which is where it is SAID to be meanwhile; `to` where it has been taken; `asked` how
-   * many times that makes. Null the rest of the time, when the element is where it reads.
+   * many times that makes; `before` where it had been sent earlier and never shown the frame of
+   * ([owedBefore]). Null the rest of the time, when the element is where it reads.
    *
    * Nobody outside is to see the frame off. The player asks where an element is before it sends it
    * anywhere, and sends it nowhere that it already is. Told the frame off, it took a scrub to that very
@@ -375,7 +392,7 @@ export class ClipMedia extends EventTarget {
    * sent it, under a playhead that had moved on. So the place read is the place it was sent
    * ([currentTime]), and anything that sends it anywhere meanwhile calls the way back off and is obeyed.
    */
-  private away: { seconds: number; to: number; asked: number } | null = null;
+  private away: { seconds: number; to: number; asked: number; before: readonly number[] } | null = null;
 
   /** When the compositor last drew from this slot; see [shown]. */
   private drawnAt = Number.NEGATIVE_INFINITY;
@@ -486,18 +503,18 @@ export class ClipMedia extends EventTarget {
       // the way back, made now, and counted as one.
       this.forgive();
       this.element.currentTime = seconds;
-      if (Math.abs(away.seconds - seconds) > SEEK_EPSILON_S) this.owe(seconds, 0, undefined, away.seconds);
-      else this.owe(seconds, away.asked + 1, away.to);
+      if (Math.abs(away.seconds - seconds) > SEEK_EPSILON_S) this.owe(seconds, 0, undefined, [...away.before, away.seconds]);
+      else this.owe(seconds, away.asked + 1, away.to, away.before);
       return;
     }
     const was = this.live.currentTime;
-    // The frame of where it was sent before, where that one has still not come: it may yet, after this.
-    const pending = this.picture ? null : this.owedAt;
+    // The frames of where it was sent before, where they have still not come: any may yet, after this.
+    const pending = this.picture || this.owedAt === null ? [] : [...this.owedBefore, this.owedAt];
     this.live.currentTime = seconds;
     // A write that leaves the clock where it is has no new frame to show, and none is waited for: the
     // player makes such writes on purpose, and each would be asked again for a frame that cannot come.
     // Whatever the write before it is still owed, it still is.
-    if (!this.picture && Math.abs(was - seconds) > SEEK_EPSILON_S) this.owe(seconds, 0, undefined, pending ?? undefined);
+    if (!this.picture && Math.abs(was - seconds) > SEEK_EPSILON_S) this.owe(seconds, 0, undefined, pending);
   }
 
   /**
@@ -544,11 +561,12 @@ export class ClipMedia extends EventTarget {
    * off ([away]). And the frame it was taken off to must not be taken for the frame owed once it is back:
    * `from` is where it was taken, and which frame is the one owed is told by it ([isFrameOf]).
    */
-  private owe(seconds: number, asked: number, from?: number, pending?: number): void {
+  private owe(seconds: number, asked: number, from?: number, before: readonly number[] = []): void {
     this.forgive();
     const element = this.element as HTMLVideoElement & FrameAware;
     if (typeof element.requestVideoFrameCallback !== 'function' || !element.currentSrc) return;
     this.owedAt = seconds;
+    this.owedBefore = before;
     // Sent further on while the frame of where it was sent before had still not come: that frame can
     // come out now, late, and it began by where the element was - so by here too, and inside what a
     // frame of here is held to. It is the frame of here only where no other begins in between, which
@@ -556,7 +574,17 @@ export class ClipMedia extends EventTarget {
     // that is, or the way off and back, answers instead. In Safari on the iOS 26.5 simulator, a scrub
     // 40 ms on, made while the frame of nought was still owed, was answered by the frame of nought 20 ms
     // later, and the frame that begins at 33 ms never came.
-    const stale = pending !== undefined && seconds > pending + SEEK_EPSILON_S ? pending : undefined;
+    //
+    // By ANY earlier place, not the last alone. Sent to one second, back to half a second and on to a
+    // little past one, with no frame out all the while, the frame of one second is the late one, and it
+    // began after the place before this - which was all that was remembered - and inside what a frame of
+    // here is held to. So every place whose frame has not come is carried along, through the way off and
+    // back as well, until a frame is taken for the one owed.
+    let stale: number | undefined;
+    if (from === undefined) {
+      // The latest of them this place is further on than: what began by that one began by the others too.
+      for (const place of before) if (seconds > place + SEEK_EPSILON_S && (stale === undefined || place > stale)) stale = place;
+    }
     let landed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const ask = (): void => {
@@ -586,7 +614,7 @@ export class ClipMedia extends EventTarget {
         this.forgive();
         if (this.picture || !element.paused) return;
         element.currentTime = seconds;
-        this.owe(seconds, asked + 1, to);
+        this.owe(seconds, asked + 1, to, before);
       };
       const trip = {
         off: (): void => {
@@ -598,7 +626,7 @@ export class ClipMedia extends EventTarget {
       wait = setTimeout(back, SEEK_LANDS_MS);
       this.owed = trip;
       // Said to be where it was sent for as long as it is off it ([away]).
-      this.away = { seconds, to, asked };
+      this.away = { seconds, to, asked, before };
       element.currentTime = to;
     };
     const onLanded = (): void => {
@@ -648,6 +676,7 @@ export class ClipMedia extends EventTarget {
     this.owed?.off();
     this.owed = null;
     this.owedAt = null;
+    this.owedBefore = [];
     this.away = null;
   }
 
