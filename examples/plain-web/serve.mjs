@@ -9,6 +9,9 @@
  *                          resolves to the real files the way a bundler would resolve it
  *   /video-editor/assets/  a copy of the package's `dist/components/assets`, which is what
  *                          `setEditorAssetPath('/video-editor/')` in example.js points at
+ *   /labeling/             MediaPipe's runtime and WebAssembly out of `node_modules`, and the kit's
+ *                          models out of `web-assets/labeling`: what Focus finds people with, and what
+ *                          follows a face a sticker is let go on (docs/media.md)
  *
  * Nothing is copied and nothing is built. The package is installed here as a self link, so
  * `node_modules/capacitor-video-kit` is a symlink back to this repository and what the page loads is
@@ -24,9 +27,16 @@ const repo = resolve(here, '..', '..');
 
 const PORT = Number(process.env.PORT ?? 5173);
 
+const mediapipe = join(repo, 'node_modules', '@mediapipe', 'tasks-vision');
+
+/* In order: the first root a path starts with that holds the file answers it. */
 const ROOTS = [
   { prefix: '/node_modules/', dir: join(repo, 'node_modules') },
   { prefix: '/video-editor/assets/', dir: join(repo, 'dist', 'components', 'assets') },
+  { prefix: '/labeling/wasm/', dir: join(mediapipe, 'wasm') },
+  /* The runtime is one file of the package's root, which is not a folder to serve whole. */
+  { prefix: '/labeling/vision_bundle.mjs', file: join(mediapipe, 'vision_bundle.mjs') },
+  { prefix: '/labeling/', dir: join(repo, 'web-assets', 'labeling') },
   { prefix: '/', dir: here },
 ];
 
@@ -43,6 +53,9 @@ const TYPES = {
   '.jpg': 'image/jpeg',
   '.mp4': 'video/mp4',
   '.mp3': 'audio/mpeg',
+  /* A browser compiles WebAssembly as it arrives only when it is served as WebAssembly. */
+  '.wasm': 'application/wasm',
+  '.tflite': 'application/octet-stream',
 };
 
 /* The one thing worth failing loudly about: the page loads the built package, not the sources. */
@@ -80,7 +93,11 @@ createServer((request, response) => {
  * because following it is the point.
  */
 function locate(path) {
-  for (const { prefix, dir } of ROOTS) {
+  for (const { prefix, dir, file } of ROOTS) {
+    if (file) {
+      if (path === prefix && exists(file)) return file;
+      continue;
+    }
     if (!path.startsWith(prefix)) continue;
     const full = resolve(dir, `.${path.slice(prefix.length - 1)}`);
     if (full !== dir && !full.startsWith(`${dir}/`)) return null;

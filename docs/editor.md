@@ -82,9 +82,403 @@ On the Track sheet the frame is the box's. A finger on the box moves it, or size
 it puts the box under it once it lifts or moves - not as it lands, because a second finger joining it
 makes the two a pinch, which sizes the box where it is.
 
+**A face is followed as a face.** Where the page has a face finder (`EditorMediaHost.faceFinder`, see
+[Finding faces in the page](media.md#finding-faces-in-the-page)) a run whose box is on a face follows
+the face rather than the pixels in the box: the finder says where the face is in every frame it can
+read one - its middle, its size and the tilt of its eyes - and `ObjectTracker` only carries it through
+the frames the finder cannot read, turned away or half covered (`face-follow.ts`). Nobody has to ask
+for that; the run's first frame decides it, so the Track tool and a fix of a track get it, and a box on
+anything else, and every box where there is no finder, is followed as it always was. Where two faces
+are in a box, it is the one whose middle is nearer the box's, not the one the finder is surer of.
+
+A face that was PICKED does ask (`TrackRunRequest.faceOnly`): a sticker let go on a face, and a box put
+round a face by a tap on the Track sheet for as long as it is left where the tap put it, on the picture
+it was put on. That run is handed the face's own box in its footage, how the face looked there and where
+its eyes were (`TrackFaceSource`), and follows that face or nothing. Two things have to hold on the
+frame it starts from:
+
+- The frame, cut at the box by the same eyes, is all but the picture the face was picked on: 0.9 alike.
+  It is the same frame read at the run's own size, and over 503 faces of two films it measured 0.996 at
+  the least; another face on the same frame read 0.52 at the most, and the same cut five seconds on 0.41
+  at the most nineteen times in twenty. A run that is not on the frame the face was picked on stops here.
+- A face the finder is sure of sits there: its middle within 0.15 of the box's width of the box's, and
+  its size within a quarter of the box's. The same 503 faces came back within 0.09 and between 0.90 and
+  1.09. Of two that do, the nearer.
+
+It never follows the box as a box, and never somebody else whose face overlaps the one that was picked,
+however sure the finder is of them. Faces that do not qualify are not in the running at all, so one that
+is nearer, bigger or surer cannot cost the run the face that fits.
+
+And it runs in the face's OWN video, which the face names, not in whatever video is under the middle of
+its box when the run starts. Those can differ: a small video lying over the face's nose with the rest of
+the face showing round it, or a video over the face that has become most of what shows there since the
+face was lit. Sent to that one, the run followed whatever it had in the same place as the face that was
+picked - or nothing, with the face there on screen.
+
+A box drawn or moved by hand is a box like any other: a face in it is followed as a face where one
+qualifies - its middle in the box, its size a good part of the box's, the nearest the box's middle first -
+and otherwise the box is. And the answer to a tap that lands after the picture under it has changed - the
+frame was slow to read, and the customer had moved on - is dropped: the box stays the plain one the tap
+put down, and is nobody's face's.
+
+A finder finds faces, not people, and footage cuts: the next shot can put somebody else's face where
+this one was. So a face is only ever taken for the same one by how it looks: a small grey patch of it,
+its eyes at fixed places, compared with patches at least a third of a second old. Found where it was -
+under the tracker's box, or in the same place in a picture that has not changed - it has to be 0.6
+alike (`SAME_FACE`). Anywhere else, across a cut above all, it has to be 0.7 alike (`FOUND_AGAIN`), a
+face the finder is sure of, and there within a quarter of a second of the cut (`AFTER_CHANGE_MS`). That
+is counted from the FIRST change since the finder last saw the face: a second cut before the face is
+found does not start the wait again. A cut, a dissolve or a whip of the camera is told from a coarse
+grid of the frame's brightness.
+
+That is a deliberately narrow door. Measured over two films, one person either side of a jump cut in
+one take reads 0.77 and up and two different people 0.53 at the most - but the same person in ANOTHER
+shot reads anywhere from 0.47 to 0.78, less like themselves than a stranger can be. So a jump cut in
+one take is followed across, and any other cut ends the path: following somebody into the next shot is
+another sticker let go on them there. A sticker that stops is a small fault, one that hops onto a
+stranger is not.
+
+A SLOW cross-fade is the one change of picture that looking like "a moment ago" cannot catch. Over a
+second or more each frame looks like the one a third of a second before it all the way from one
+person's face into another's in the same place - a slideshow between two portraits - and the tracker
+follows the pixels across. So two things are watched for arriving that way, every cell of a grid moving
+along one straight line, which is what a fade does and a camera or a head moving does not:
+
+- **The whole picture** (`SceneWatch`, `'fade'`), a 16 by 16 grid of the frame, over one, two and three
+  seconds.
+- **The face itself**, an 8 by 8 grid of the box the tracker holds the face in, riding with that box and
+  turning with it, over half a second and one, two and three seconds. Two pictures can be alike
+  everywhere but in whose face it is - the same room, the same chair - and the whole picture's grid then
+  hardly moves; and two shots that both move bend the whole picture's line while the two faces stay one
+  on the other. Held still by the tracker, a face fading into another is a straight line whatever the
+  rest of the picture does.
+
+While either says so, a face is only taken up when it is 0.7 alike to the FIRST look of the run,
+whatever it has looked like on the way. One that is not has everything since it last was taken back on
+the frame the fade is first seen - so a run that is stopped, or footage that ends, after that keeps none
+of it - and is gone a quarter of a second on unless it is plainly itself again. What is taken back that
+way is lost outright, the frames the tracker alone had answered for with the rest. A title fading in
+over a shot, or a shot coming up out of white, reads as a fade too, and costs a face that still looks
+like itself nothing.
+
+The face's box is read in a box that is started again whenever the tracker has slid off the face, and
+each start is half a second of not reading it. So once the face itself has been seen fading, the rule
+stands for three seconds past the last frame it was - as long as a fade is read over - and from a frame
+the face is not found on in that time until it is found again, plainly itself: nobody is taken for the
+face meanwhile, and the tracker's word alone is good for nothing.
+
+Measured, with the real finder and the real tracker, on fades made between two different real faces
+put in the same place:
+
+- **Whole pictures fading**, half a second to four seconds: each path ended 31 to 47% of the way across.
+- **Only the face changing**, the rest of the picture the same, half a second to ten seconds, on six
+  pairs of faces: each ended 32 to 53% of the way across. Before this watch five of the six pairs ended
+  on the second person at every length of a second and more; the sixth, a face a third of the frame
+  across, moved the whole picture's grid enough to be told by that.
+- **Two playing shots, the two faces kept one on the other** while everything else moved, half a second
+  to two seconds: each ended 39 to 55% of the way across, with no sighting taken past 53%. Before, two
+  of the one-second ones ended on the second person. With the faces left to drift apart as two shots
+  do, 43 to 62%.
+
+And over 126 real face paths from twelve clips - a hand-held family film, eleven edited ones - `'fade'`
+was said on five paths, all of them at a real fade (a clip fading in, the film fading out), the same
+five as before: off those, of 5,822 stretches the face's box was read over, the two halves had moved it
+far enough to compare on 226, and the straightest of those read 0.74 against the 0.9 a fade has to.
+
+What is NOT caught:
+
+- A fade of one face into another over fifteen seconds with nothing else changing: one of two pairs
+  ended on the second person (ten seconds did not, on either). Each half of the longest stretch read has
+  to move the face's box six grey levels.
+- A fade that the footage ends on before it has been told for one. The face's box tells a fade of a
+  second or more by its half way; a half-second one three quarters of the way through.
+- A face the tracker holds nothing of: its box is what the face is read in. Over the same real paths
+  that was 4 of 5,468 frames a face was followed on.
+- One face turned into another by anything that is not a fade - a morph that moves its features across.
+
+The tracker never says whose face it is. It carries the face through the frames the finder cannot
+read, and its word alone is kept only on a frame where what is under its box still looks like the face
+- 0.6 alike to the same looks the finder's own sightings are held to - and for 0.3 s past the finder's
+own last sighting at most (`CARRY_MS`). A box follows pixels across a cut the picture's watch did not
+see, or into a dissolve, as readily as it follows a face: the first frame its box shows something else
+is where its word ends, and it is not good again until the finder has seen the face. The frame between
+two of the finder's looks, which the tracker answers, is held to the same: where its box shows something
+else the finder is asked on that frame too. So a face going out with its shot stays under its sticker
+for as long as it is most of what is there, and no longer. Beyond that the tracker's word stands only
+once the finder has seen the face again where the tracker brought it. Unseen by the finder for a second
+and a half (`GONE_MS`), the face is gone and the run ends there, whatever the tracker still holds. So a
+face track's path is the part the face was on screen for, from the first frame it was seen on to the
+last, and either side of those the frames the tracker's box still showed it on, 0.3 s of them at most
+(`TrackRunResult.kind` is `'face'`).
+
+Measured over the same 126 real paths, with the follower from before this rule and the one after it
+fed the very same frames, turn and turn about: 107 start, end and say the same and have as many
+sightings; 16 end 33 to 300 ms sooner, on the frames a cut, a wipe or a dissolve had put something else
+under the box; and three have one sighting more or fewer, two of those inside the film's own fade-out.
+The finder's sightings are the same 2,675 in all, and all the paths together are 1.3% shorter. One of
+the 16 is in the family film: its child's shot ends in a wipe that opens the next shot through the
+middle of the face, and the sticker now ends two frames sooner there, on the last frame its box showed
+the first face.
+
+WHERE the face is put was compared as well, on the 5,295 frames both followers keep. On 5,185 it is the
+same to the last digit - middle, size, scale and tilt - and 119 of the 126 paths are that on every
+frame both keep, which says nothing of the frames only one of them keeps. Of the 107 that start, end
+and say the same, 104 are among the 119. The other 110 frames are in five paths, three of them in the
+film's fade-out. Where the rule has
+the finder asked on a frame the tracker used to answer, its looks fall on the other frame of each pair
+from there on, so each follower reads from the finder what the other one carries: the two are then
+never more than 0.07 of the face's width apart, 5.7% in size and 4.9 degrees in tilt. One of the 107 is
+such a path, on 48 of its 110 frames. Two more of the 107 differ only in a frame or two where the
+tracker's word is no longer taken, with the face in the same place on them.
+
+None of those waits is run past. Each is counted from the finder's own sighting - the frame between two
+of its looks, which the tracker answers, counts for none of them - and on the first frame after one is
+over the face is gone without being looked for, so a face that turns up one frame late is not taken up.
+What that leaves a path able to cross with the face not seen in it is 0.25 s of frames after a cut,
+whatever is in them, and 1.5 s inside a shot: a sticker glides through those at the face's own speed.
+
+A run that only glimpsed the face - the finder saw it for an instant - says so
+(`TrackRunResult.glimpse`) and puts nothing on the post: the editor says `Face not followed. Try another
+frame` and leaves the layer where it was let go. So does the run of a sticker let go on a face that
+then does not find the face on the frame it starts from, or has no finder by then: it is not followed
+as a box instead, which would pin the sticker to a patch of picture for as long as the sticker lasts.
+
+A new layer starts on the whole millisecond at or before the playhead, never the nearest one. A
+playhead resting where playback stopped is rarely on a whole millisecond, and a layer given the nearest
+one could start a fraction after it: added at 1252.946 ms it started at 1253, so it was not drawn on
+the frame it was added on and a press there took the video under it instead - about half the time
+after any pause, and with it any chance of putting the layer on a face.
+
+A paused seek is not over until its frame is out. Once a track lands the result plays back once and
+the preview goes back to the frame the box was drawn on, and on WebKit that last step could leave the
+picture behind: the playhead said 00:00, the sticker and the track's box were drawn where the face is at
+00:00, and the picture under them was the last frame played - for a sticker cut to the stretch its face
+is on, the next shot. It was found in the packaged app on an iPhone simulator, and it is the element's
+doing: it reads the new time and says `seeked`, and goes on showing the frame it was paused on, to the
+screen and to whatever draws from it. Drawing again does not help, nor does reading its clock.
+
+What tells is the element's frame callback, which says a frame is out and WHICH moment of the footage
+it is. So the preview's slot for a video (`ClipMedia`) asks for it with every seek it makes, and holds
+the seek unfinished until a frame of that place has come - not any frame: in the app, the one that came
+15 ms after the seek back to the start was the frame two and a half seconds in, the last one played,
+still on its way out. Where the right frame comes only after `seeked`, whoever drew on `seeked` is told
+to draw again. Where it has not come a quarter of a second after the seek landed, the element is taken a
+frame off and back, three times at the most: what a scrub does, and what put the picture right by hand.
+Writing the same time again is not enough. Only a slot the preview is drawing from is treated so: a
+layer made ready ahead of its window is left on its opening frame. A slot is one the preview draws from
+once it has been drawn since the seek was made, however long ago that was. A paused preview draws once
+as a seek lands and not again while nothing changes, and a page that is kept busy runs its timers late:
+held to how LATELY it had been drawn, a wait that ran three quarters of a second late found a slot
+nobody had drawn from lately, put the asking off until the next draw, and no draw came.
+
+The way off and back is the slot's own business, and two rules keep it so. While the element is a frame
+off, the slot says it is where it was sent. The player asks where an element is before it sends it
+anywhere, and sends it nowhere it already is: told the frame off, it took a scrub to that very place for
+done, and the way back then put the element, and the picture, where the older seek had sent it, under a
+playhead that had moved on. So anything that sends the element anywhere meanwhile calls the way back off
+and is obeyed, and playing puts it back first. And once it is back, the frame it was taken off to is not
+taken for the frame owed. That frame can still be on its way out, and it is the neighbour of the one
+owed.
+
+Which frame is the frame of a moment is told by where the frame BEGAN, since a frame that is on at a
+moment began at or before it. No frame that began after the moment asked for is taken, by however
+little: not the one the element was taken off to, not the one it was showing a moment ago. A frame used
+to be allowed to be 20 ms early, and at the very start any was taken; 16 ms into footage of 30 frames a
+second, that took the frame that begins at 33 ms for the one that begins at nought. Chromium says of
+every paused seek the moment its frame began (1200 ms for a seek to 1233, nought for a seek to 16, in
+all ten clips tried), and so does Safari on the iOS 26.5 simulator in the four tried, so only the
+rounding of a clock is given up. The one frame that begins after the
+moment asked for and is still its frame is the first the footage has, asked for from before it; the
+element says where its footage begins. Taken BACK a frame, as at the end of the footage, only a frame
+that began after the place it was taken to is the one owed.
+
+A seek made further on while the frame of the seek before it is still owed does not take that frame
+for its own. It can come out late, after the newer seek, and it began by the earlier place, so by the
+newer one too. It is the frame of the newer place only where no other frame begins in between, which
+nothing says; so it is not taken on the first asking, and the frame that is the newer place's, or the
+way off and back, answers instead.
+
+What is still let through: a frame that began up to 0.15 s BEFORE the moment asked for is taken for the
+frame of that moment, since slow footage has frames that long. So a seek to a moment less than that
+after the frame the element was last SHOWING - one it has already said it showed - can be answered by
+that frame again. It has not been seen to be. A paused element sent forward thirty times a frame at a
+time, and thirty times a third of a frame at a time, said the new frame every time there was one, 40 of
+40 in Chrome and 40 of 40 in Safari on the iOS 26.5 simulator. Sent to a moment inside the frame it was
+showing, Chrome said that frame again, 20 of 20, which is the right answer and what the allowance is
+for; Safari said nothing, 20 of 20, which the wait above takes for a frame that has not come, and the
+element is taken off and back. Holding a frame that was already shown to be no answer would have Chrome
+do the same on every such step.
+
+Measured on the iOS 26.5 simulator. In the packaged app, driven by touch, the screen was photographed as
+each play-back left it. Before any of this it was on the frame last played, in the one run made. With
+the element taken off and back but a callback of ANY frame taken for the answer, it was still on that
+frame in four runs of nine. With only a frame of that place taken, it was on the frame gone back to in
+eight runs of eight, and a day later, with the rules above added, in five runs of six: in the sixth it
+was on the frame last played again, on a machine a test run was keeping busy. That is the wait run late
+and the asking put off, which the rule about a slot drawn since its seek is for. Made to run a second
+and a half late on purpose, the wait put the asking off in sixteen landings of sixteen. With the rule,
+the element was taken off and back in six of sixteen, the ten others having said their frame, and all
+sixteen ended on the frame gone back to. As it is now, six touch-driven runs of six ended on it. Before
+that last rule, with the wait on time, so did forty play-backs of forty and thirty landings of thirty
+in builds that play back, and follow and land, over and over by themselves, the element taken off and
+back in 23 and 13 of them.
+
+The frame callback not coming does not by itself mean the picture is wrong. With the asking put off, the
+callback never said the frame gone back to in eight landings of sixteen, and the picture was that frame
+in all sixteen. The step off and back is then made for nothing, a frame's worth of seeking. It is what
+puts the picture right the time it is not.
+
+In Safari on the same simulator, with the editor's own player, a seek back to the start half a second
+after a pause was left on the wrong frame three times in three before any of this. As it is now it
+ended on the frame gone back to ten times in ten, and a seek to 16 ms ten times in ten, the element
+taken off and back in two and three of them. Of twenty-four scrubs made to where the element would be
+taken off to, eight came while it was off: all eight ended with the element and the playhead at the
+newer place and the frame that begins at 33 ms the one said last, in four by itself and in four once
+the element had been taken off and back. Before the rule about a frame still owed, one such scrub in
+four was answered by the frame of nought.
+
+**A sticker or a photo let go on a face follows it.** While one is dragged over the picture the faces
+on the frame light up as things to drop on, as the tracks' things do, each a moment after the drag
+starts (a frame is read and searched - one look of the finder with each frame the screen draws, so the
+drag keeps its own - and the search kept for the next drag on that frame). Let go
+with its middle on one, the layer is followed from there without another tap: the Track sheet opens
+with the run already going, and the layer lands pinned where the finger left it, growing and tilting
+with the face, and cut to the stretch the face is there for - past it the layer would sit over the
+next shot. A layer whose tracking was taken off by hand is not offered a face again. The move and the
+follow are two steps to undo, and Undo or Redo while the run is still going calls the run off, so
+nothing lands behind the step that was taken back. The lit faces belong to the picture they were found
+on (`EditorStore.trackPicture`: each video on screen, the frame of it showing, where it is drawn and how
+much of it shows, and the transition two clips are on screen in at once where there is one).
+The moment the playhead is anywhere else there are none - and none where it has stayed put and an edit
+or an undo has put another frame under it, a clip moved or sped up or cropped, a video layer made
+transparent, fainter or brought back, a transition put on - until that picture has been searched.
+
+Only the one under the finger glows. Things on offer, faces and tracks' things alike, are drawn at half
+strength with no glow, and the one the layer is over is drawn whole, with its glow and what letting go
+there does. A glow drawn faint is not faint on an iPhone: WebKit draws a shape that casts a canvas
+shadow at full strength whatever the canvas's `globalAlpha` says. Measured at the middle of a box drawn
+at half strength with its glow: 255 of 255 in Safari on the iOS 18.5 simulator and in desktop WebKit,
+the same as a box drawn whole, and 152 in Chromium. With no glow it is 128 in all three. So on an iPhone
+every thing on offer was as bright as the one under the finger. The kit's browser tests run in Chromium
+only, where the old drawing passed, so one of them now holds the strength itself (118 to 138), which
+the glow fails there as well (151).
+
+Every number in that picture is the number itself, and none is rounded: two pictures that differ by
+however little are two pictures. A layer at 49.98% has the clip under it as most of what shows and at
+50.02% is most of it itself; with the opacity kept to a tenth of a percent those were one picture, and a
+face of the clip lit on the first was still lit on the second.
+
+What that picture is does not depend on the video's SHAPE being known. A phone's WebView reports a
+video's shape only once it has a frame of it to show, which can be after a sticker has been picked up.
+While the shape was part of the picture, learning it read as another picture: the faces a look had just
+found were thrown away, and nothing looked again. That was found on iOS, where no face lit at all on
+the first drag; where each video is drawn is now read off a square standing in for it.
+
+What the shape DOES decide is which of two videos a point is on, and that is never kept from before it
+was known. A look keeps every face it finds, in every video it searched, and which of them show
+(`EditorStore.trackFaces`) is worked out each time it is read: a face's own video is most of what shows
+at its middle, is not one of two clips in a transition, and no track follows the face already. So a
+face under the bar beside a video fitted whole in a wider rectangle is lit the moment that video's
+shape is known, without another look; sifted once as the look landed, it stayed dark until the next.
+
+A video's shape is also taken from its own file wherever the file is opened - by a look, by a fit, by a
+run measuring it - and kept where no element has said yet, so a look knows the shape of every video it
+searched by the time its faces land. Until either has said, a video's rectangle stands in for its
+picture, where the rectangle is DRAWN at that instant: turned, moved by a layout, under the camera. That
+covers no less than the picture does, so no video over a point is missed; it can only be taken to cover
+a bar it does not. A run that picked its video that way measures it first, and where the box or the
+corners turn out to be on a bar, it starts again on the video that shows there (a box's run and a flat
+surface's both). A PICTURE on the timeline is never opened as footage, so its shape is only its
+element's to say, and it is taken to cover its whole rectangle until then.
+
+A look at one point does the same: a sticker let go before any face was lit, which is looked for at the
+sticker itself, and a tap on the Track sheet's frame. The video it opens is measured by being opened,
+and where the point turns out not to be on that video's picture, the look starts over in the video that
+is there, before a frame of the first is read (`EditorStore.pickedStill`). And a point is taken into a
+video's footage only where the video draws it (`LayerMap.toSource`). Taken there regardless, a point on
+the bar beside a cropped video landed on the part of its footage the crop takes away: a sticker let go
+at once on the face showing in that bar followed a face in the cropped video that nobody could see, and
+a tap there put the Track sheet's box round it.
+
+**Which video is the picture at a point is asked once everything drawn over it is measured, and again
+after every wait.** The answer is only as good as what is known of the shapes of ALL that is drawn over
+the point. With a video at 45% over a second layer at 40% over the clip, the video is most of what
+shows (45% against 22% and 33%) for as long as the second layer is taken to fill its rectangle, and the
+clip is (55% against 45%) once that layer turns out not to reach the point. So whoever is about to act
+on the answer - a look at one point, a box's run, a flat surface's - first has every video and picture
+over the point measured that has not said what shape it is (`EditorStore.measureOver`): a video by its
+file, a picture by the page's own image decoder. A look of the whole frame measures the pictures on
+screen before its faces land, for the same reason; the videos it has opened already. And the answer is
+asked again after anything that was waited for, since one that could not be measured can still say its
+shape at any moment: after a frame has been read as well as before it, and by a run once more before it
+keeps anything. A look that had asked before its frame was read, and not after, saved its track on the
+video on top when the layer under it said its shape during the read. A run that finds itself on a video
+that is no longer the picture keeps nothing: a box is followed again in the video that is, and a face
+that was picked is followed as that face or not at all, and the customer is told. A run is held to the
+point it was started on - the middle of its box, and for a face where the face was found - only while
+the picture is the one it started on.
+
+**Nothing is kept on an answer that can still change.** Something that would not be measured can say
+its shape after a run has landed, when there is nobody left to ask again: a track saved on the video on
+top stayed there when the layer under it said, later, that it never reached the box. What is not known
+of a layer that has not said its shape is one thing, whether it reaches the point, since its rectangle
+stands in for it and covers no less than its picture will. It does whatever its shape where it is
+fitted to FILL its rectangle, and near the middle of a rectangle it is fitted inside (asked of a
+picture a fiftieth as wide as it is high, and of one fifty times as wide: one that draws at the point
+at both draws there at every shape between). Any other may or may not, and the answer is settled only
+if it is the same video either way, for every such layer (`EditorStore.unsettled`). Where it is not, a
+run keeps nothing and says "Not tracked. Try again", a sticker let go follows no face, and no face is
+lit there; the next press, once the layer has said its shape, follows in the video that is the picture.
+A layer that shows too little to be the picture either way holds nothing up. A track that is mended
+hands over the shape it was made with, so a clip nothing has measured since the post was opened is not
+taken for a layer of unknown shape. A picture that will not be measured is still pinned to with the
+frame's own shape standing in for it, but only where it reaches the box whatever its shape.
+
+Only video that can be seen is searched, and the picture at a point is the video that is MOST of what
+shows there. A layer at no opacity at all draws nothing: its faces are not offered, and it hides none of
+the faces under it from a sticker or from the Track sheet's box. Any other shows as much as it is drawn
+at, times what the layers over it let through: a layer at 40% over the post's own clip is two fifths of
+the picture and the clip under it three fifths, so the clip is the picture there - its faces are the
+ones lit, a sticker let go on one follows the clip, and the Track sheet's box goes on the clip. At 60%
+it is the layer. Of two that show alike, the one in front.
+
+Which video a face is in is asked at the face's MIDDLE, and a face is offered at the size it is on
+screen, however small. So a small video lying over the middle of a face hides that face from a dragged
+layer while most of it still shows, and the small video's own faces are the ones offered there. Tried
+with a video 0.05 of the frame wide over the middle of a face 0.15 wide: the face lit there was the
+small video's own, 0.009 of the frame across, and a sticker let go on it followed that face, in the
+small video. The face under it is still followed from the Track sheet: a tap on the part of it that
+shows fits the box to it, and Track follows it in its own video.
+
+While two of the post's clips are on screen at once in a TRANSITION, neither is the picture: each is
+mixed with the other, and moved, wiped or blurred as the transition has it, so a face found in either
+clip's footage is not a face on the frame. No face is lit there, a tap on the Track sheet's frame there
+is on nobody's face, and a box drawn there by hand is followed as the box it is - on the clip coming in,
+as a box put there always was - and never as a face its footage happens to have under it.
+
+**Track pressed while a tap is still being fitted waits for that fit, and for nothing else.** A tap on
+the Track sheet's frame puts a box a thumb wide down at once and fits it a moment later, and Track
+pressed in that moment is held so the run follows the fitted box. It is held on the box and the picture
+it was pressed on. Whatever happens to either meanwhile wins over it, as it wins over the fit: the
+playhead moved, an edit or an undo putting another picture under it, the box dragged or put down again
+by another tap, the sheet shut. The press then starts nothing, and the box is still there to press Track
+on. Picked up again where the wait ended, it followed whatever the box happened to be over on the
+picture the customer had moved to - a face of a clip Track was never pressed on. A fit that is still
+not in after 1.2 s (`FIT_WAIT_MS`) is not waited for: the run starts on the box the tap put down. And a
+fit that was dropped because the box was drawn by hand under it leaves nothing for a later press to wait
+on, which it used to for the whole 1.2 s.
+
+The same goes for what a track follows. A face counts as followed already only by a track whose own
+footage on screen at that instant is the very clip the face is in: not one on another video in the same
+place, and not one on the same video used a second time as a layer. And a track's thing is lit for a
+layer to be let go on only where it can be seen (`EditorStore.trackThingSeen`) - its own footage most
+of what shows under it, and not one of two clips in a transition - so it cannot take the drop from a
+face that is there to be seen. It is still a track of the post, and the Track sheet still pins to it.
+
 | Export | What it is for |
 |---|---|
 | `ObjectTracker` | Follows a box through luma frames, in either direction; reports a frame it lost the thing in. |
+| `FaceFollower`, `faceAt`, `facesIn` | Follows one face through luma frames with a `FaceFinder` handed in; the face at a point of a frame; every face in one. |
 | `compileLayerMotion`, `trackedPoseAt`, `trackedThingAt` | A tracked layer's motion keys, where it is drawn at an instant, and where its thing is. |
 | `repinOverlay`, `untrackOverlay`, `withTrackRun` | The edits: move a tracked layer and keep it following from there; take its track off where it stands; put a run's path on it, or mend a path from where it slipped. |
 

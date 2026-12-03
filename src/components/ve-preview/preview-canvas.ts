@@ -938,7 +938,8 @@ export function movedShot(shot: BaseShot, motions: LayoutMotions, atMs: number, 
  * which the caller has already refused for having no frame, so it is never actually drawn.
  */
 function drawableOf(video: PreviewSource): LayerSource {
-  return video instanceof ClipMedia ? (video.drawable ?? video.element) : video;
+  // Taken through [ClipMedia.shown], which is how the slot knows it is on screen.
+  return video instanceof ClipMedia ? (video.shown() ?? video.element) : video;
 }
 
 /**

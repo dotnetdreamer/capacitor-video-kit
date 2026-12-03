@@ -4,7 +4,7 @@ import { computed, signal } from '@preact/signals-core';
 import { deferredEffect } from '../../bridge/deferred-effect';
 import type { EditorContext } from '../../bridge/editor-context';
 import { SignalWatcher } from '../../bridge/signal-watcher';
-import { OVERLAY_BASE, isOverlayVisibleAt } from '../../editor';
+import { OVERLAY_BASE, isOverlayVisibleAt, nextTrackHue } from '../../editor';
 import { isBehind } from '../../editor/people-matte';
 import { cropStageBox, cropWindowBox, orWhole, type FrameBox } from '../../state/clip-framing';
 import { computedWith } from '../../state/computed-with';
@@ -18,6 +18,7 @@ import {
   NO_TARGETS,
   OverlayGestures,
   chromeBounds,
+  faceTargets,
   handleSpot,
   layerBox,
   layerTransform,
@@ -32,6 +33,9 @@ import { PreviewPlayer } from './preview-player';
 import { SubjectOverlay } from './subject-overlay';
 import { TrackOverlay } from './track-overlay';
 import { zoomArea, zoomLevelLabel } from './zoom-area';
+
+/** How long the playhead has to rest on a frame, with a box being aimed, before the faces on it are looked for. */
+const FACE_LOOK_AFTER_MS = 250;
 
 /**
  * One layer as the render places it AT REST. Positions and sizes are percentages of the frame; the
@@ -334,6 +338,19 @@ export class VePreview implements EditorPlayer {
    */
   readonly trackTargets = signal<readonly DropTarget[]>(NO_TARGETS);
   readonly trackHot = signal<string | null>(null);
+  /**
+   * Everything the layer being dragged can be dropped on: the tracks' things, and the faces nothing follows
+   * yet, which land a beat into the drag as the store finds them. In the colour a face's track will take.
+   */
+  private readonly dropOn = computed<readonly DropTarget[]>(() => {
+    const tracks = this.trackTargets.value;
+    if (!this.dragging.value) return tracks;
+    const store = this.ctx.store;
+    const faces = store.trackFaces.value;
+    return faces.length === 0 ? tracks : [...tracks, ...faceTargets(faces, nextTrackHue(store.tracks.value))];
+  });
+  /** What a scrub waits out before the faces are looked for on the frame it stopped at. */
+  private faceTimer?: ReturnType<typeof setTimeout>;
 
   private player: PreviewPlayer | null = null;
   /** The compositor: everything the customer sees of their own footage; see [PreviewCanvas]. */
@@ -834,6 +851,7 @@ export class VePreview implements EditorPlayer {
 
   disconnectedCallback() {
     this.watcher.stop();
+    clearTimeout(this.faceTimer);
     for (const dispose of this.disposers) dispose();
     this.disposers.length = 0;
     for (const media of [this.baseMedia, this.partnerMedia]) {
@@ -930,7 +948,7 @@ export class VePreview implements EditorPlayer {
     this.player.start();
 
     if (this.subjectsEl) this.subjects = new SubjectOverlay(store, this.subjectsEl);
-    if (this.trackEl) this.trackOverlay = new TrackOverlay(store, this.trackEl, { targets: this.trackTargets, hot: this.trackHot });
+    if (this.trackEl) this.trackOverlay = new TrackOverlay(store, this.trackEl, { targets: this.dropOn, hot: this.trackHot });
     this.gestures = new OverlayGestures(store, stage, {
       dragging: this.dragging,
       moving: this.moving,
@@ -1041,6 +1059,7 @@ export class VePreview implements EditorPlayer {
                 store.trackThing.value,
                 store.trackPeople.value,
                 store.trackPeopleBoxes.value,
+                store.trackFaces.value,
                 store.trackScene.value,
                 store.playheadMs.value,
                 // The four corners of a flat surface, and its run.
@@ -1051,7 +1070,7 @@ export class VePreview implements EditorPlayer {
                 store.surfaceThing.value,
               ] as const)
             : this.dragging.value
-              ? ([this.trackHot.value, this.trackTargets.value, store.playheadMs.value] as const)
+              ? ([this.trackHot.value, this.dropOn.value, store.playheadMs.value] as const)
               : null,
         () => this.trackOverlay?.request(),
       ),
@@ -1065,6 +1084,19 @@ export class VePreview implements EditorPlayer {
         () => this.aimingNewTrack.value,
         aiming => {
           if (aiming) store.findTrackPeople();
+        },
+      ),
+    );
+
+    // The faces on the frame, which a tap aims at too, are one picture's: looked for again where the playhead
+    // comes to rest while a box is aimed, a moment after it has, so a scrub does not search every frame it
+    // passes - and where an edit or an undo has put another picture under a playhead that stayed where it was.
+    this.disposers.push(
+      deferredEffect(
+        () => (this.aimingNewTrack.value && !store.playing.value ? `${store.playheadMs.value} ${store.trackPicture.value}` : null),
+        at => {
+          clearTimeout(this.faceTimer);
+          if (at !== null) this.faceTimer = setTimeout(() => store.refreshFaces(), FACE_LOOK_AFTER_MS);
         },
       ),
     );

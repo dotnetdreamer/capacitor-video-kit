@@ -988,7 +988,7 @@ export class VeTimeline {
       const span = this.runSpan(run);
       if (!span) return null;
       const pps = store.pps.value;
-      const look = nextTrackLook(store.tracks.value);
+      const look = nextTrackLook(store.tracks.value, !!run.face);
       const w = Math.max(MIN_ITEM_PX, ((span.endMs - span.startMs) / 1000) * pps);
       return { x: this.pad.value + (span.startMs / 1000) * pps, w, ...span, name: look.name, hue: trackHue(look.hue), short: w < LANE_GLYPH_ONLY_PX };
     },
@@ -4900,13 +4900,14 @@ function trackHue(hue: number): string {
 }
 
 /**
- * The name and the colour a new track lands with: the lowest "Track N" no track of the post is called,
- * and the colour the fewest of them are drawn in, the first such. The store's own choice when a run
- * lands, made here too so the row a run fills in is the row it lands as - the same name, in the same
- * colour - rather than a placeholder that changes under the customer's eyes as the track arrives.
+ * The name and the colour a new track lands with: the lowest "Track N" no track of the post is called -
+ * "Face N" for a run that follows a face - and the colour the fewest of them are drawn in, the first
+ * such. The store's own choice when a run lands, made here too so the row a run fills in is the row it
+ * lands as - the same name, in the same colour - rather than a placeholder that changes under the
+ * customer's eyes as the track arrives.
  */
-function nextTrackLook(tracks: readonly EditTrack[]): { name: string; hue: number } {
-  return { name: nextTrackName(tracks), hue: nextTrackHue(tracks) };
+function nextTrackLook(tracks: readonly EditTrack[], face = false): { name: string; hue: number } {
+  return { name: nextTrackName(tracks, face ? 'Face' : 'Track'), hue: nextTrackHue(tracks) };
 }
 
 /** A number for each path a track has had, by the path's sample times: see [TrackedRowView.version]. */

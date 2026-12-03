@@ -153,6 +153,7 @@ import {
   compileLayoutMotions,
   layoutAnimationPreset,
   layoutOpenings,
+  layoutRectAt,
   setBackground as setBackgroundOp,
   setTrackLayoutAnimation,
   type LayoutMotions,
@@ -212,7 +213,9 @@ import {
 } from '../editor';
 
 import type { EditorSource, HapticKind, ResolvedEditorHost } from '../host/host.types';
+import { faceAt, faceLook, facesIn, type FaceFinder, type FoundFace } from '../editor/face-follow';
 import { fitBoxAt, type FitFrame } from '../editor/fit-box';
+import type { LumaFrame } from '../editor/object-tracker';
 import { hasTrackLooks, segmentLook, type SegmentLook } from '../editor/track-looks';
 import { PeopleMask, anyoneIn, hasBehindLayers, isBehind, peopleSourceKeys, type PeopleMaskFrame, type PeopleSources } from '../editor/people-matte';
 import { resolve } from '../web-runtime/files';
@@ -236,7 +239,7 @@ import type {
   VolumeTarget,
 } from './editor.types';
 import { sameUrl } from './same-url';
-import { startTrackRun, type TrackRunLive, type TrackRunOutcome } from './track-session';
+import { startTrackRun, type OpenTrackFootage, type TrackRunLive, type TrackRunOutcome } from './track-session';
 import { isConvexQuad, quadMiddle } from '../editor/homography';
 import {
   compileOverlayQuad,
@@ -346,6 +349,128 @@ export interface TrackPersonBox {
 
 /** [EditorStore.trackPeopleBoxes] with nobody to show: one list, so nothing reading it is told of a change. */
 const NO_PEOPLE: readonly TrackPersonBox[] = [];
+
+/**
+ * A face on the picture at the playhead that nothing follows yet: its box on the frame as fractions. What a
+ * layer being dragged can be dropped on to follow it, and what a tap on the Track sheet's frame aims at.
+ */
+export interface TrackFaceBox {
+  /** Its own among the faces of one look, and never a track's id. */
+  id: string;
+  cx: number;
+  cy: number;
+  w: number;
+  h: number;
+  /** The face where it is in its own footage: what a run started on it is told to follow. */
+  source: TrackFaceSource;
+}
+
+/**
+ * A face in its own footage, on the frame it was found on: the clip, and the face's box as the finder drew
+ * it, as fractions of the source. Its box on the FRAME ([TrackFaceBox]) is the box round that as the clip
+ * is laid out, bigger than the face on a clip that is turned, and no good for telling the face from one
+ * that overlaps it.
+ */
+export interface TrackFaceSource {
+  clipId: string;
+  cx: number;
+  cy: number;
+  w: number;
+  h: number;
+  /**
+   * How the face looked on that frame (`faceLook`), and its two eyes there as fractions of the source where
+   * the finder read them: what a run started on it holds its own first frame against, to know it is on the
+   * picture the face was picked on.
+   */
+  look?: Float32Array;
+  eyes?: readonly [{ x: number; y: number }, { x: number; y: number }];
+}
+
+/**
+ * A face's box on the frame, with the face it is the box of. `seen` is the point of the frame it was found
+ * under, for a face found by a look at one point ([EditorStore.faceUnder]): where its own video has to be
+ * the picture for the face to be one that shows. A face of the whole frame's search has none, and is held
+ * to its own middle.
+ */
+type FaceAim = TrackAim & { source: TrackFaceSource; seen?: FramePoint };
+
+/** A point of the frame, as fractions of it. */
+interface FramePoint {
+  x: number;
+  y: number;
+}
+
+/**
+ * A picture's size the right way up, as the page's own image decoder reads it: null where the page has no
+ * decoder that says when it is done, where the file will not load, and where it has not within a few seconds.
+ */
+function pictureSize(uri: string): Promise<{ width: number; height: number } | null> {
+  if (typeof Image === 'undefined' || typeof Image.prototype.decode !== 'function') return Promise.resolve(null);
+  const image = new Image();
+  return new Promise(resolve => {
+    const late = setTimeout(() => resolve(null), 4000);
+    const done = (size: { width: number; height: number } | null): void => {
+      clearTimeout(late);
+      resolve(size);
+    };
+    image.onload = () => done(image.naturalWidth > 0 && image.naturalHeight > 0 ? { width: image.naturalWidth, height: image.naturalHeight } : null);
+    image.onerror = () => done(null);
+    image.src = uri;
+  });
+}
+
+/** [EditorStore.trackFaces] with no face to show: one list, for [NO_PEOPLE]'s reason. */
+const NO_FACES: readonly TrackFaceBox[] = [];
+
+/** The whole of a frame, or of a source: what a clip with no rectangle is drawn in, and one with no crop keeps. */
+const WHOLE_FRAME = { x: 0, y: 0, w: 1, h: 1 } as const;
+
+/** The longest side a frame is read at to look for faces in it: a face far off is a few pixels at a run's own size. */
+const FACE_LOOK_EDGE = 1024;
+
+/** The longest Track waits for the face finder to load before it follows the box as a box. */
+const FACES_WAIT_MS = 3000;
+
+/**
+ * Once the screen has drawn its next frame - or a moment on, where it is drawing none. What the search of a
+ * frame for faces waits on between one look and the next: the search runs under a finger dragging a
+ * sticker, and a look is most of a frame's worth of work on a phone, so one look goes with each frame and
+ * the drag keeps every one of its own. Handing the thread back any quicker way is not enough: the search
+ * comes straight back ahead of the drawing, and the sticker stutters a tenth of a second at a time.
+ */
+function nextFrame(): Promise<void> {
+  return new Promise<void>(resolve => {
+    let done = false;
+    const go = (): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(late);
+      resolve();
+    };
+    // A page that is not on screen draws no frames, and a search is not held up for one.
+    const late = setTimeout(go, 50);
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(go);
+  });
+}
+
+/** How long after the stickers' sheet opens the face finder is started: once the sheet has finished coming up. */
+const FACES_WARM_AFTER_MS = 400;
+
+/**
+ * The narrowest and the widest a picture is taken to be while nothing has said what shape it is
+ * (`EditorStore.unsettled`): no footage and no photograph is past either.
+ */
+const SHAPE_EXTREMES = [1 / 50, 50] as const;
+
+/** How many layers that have not said their shape `EditorStore.unsettled` works through: with more, nothing is taken for settled. */
+const MAX_UNSETTLED = 4;
+
+/**
+ * How far past a face's box a layer's middle still lands on it: this share of the face, and never less than
+ * [FACE_REACH_MIN] of the frame's shorter side, so a face far off can still be hit.
+ */
+const FACE_REACH = 0.3;
+const FACE_REACH_MIN = 0.03;
 
 interface HistoryEntry {
   manifest: EditManifest;
@@ -1030,6 +1155,7 @@ export class EditorStore {
     this.flushGesture();
     const entry = this.past.value.at(-1);
     if (!entry) return;
+    this.dropTrackRun();
     this.past.value = this.past.value.slice(0, -1);
     this.future.value = [...this.future.value, { manifest: this.manifest.value, label: entry.label }];
     this.manifest.value = entry.manifest;
@@ -1043,6 +1169,7 @@ export class EditorStore {
     this.flushGesture();
     const entry = this.future.value.at(-1);
     if (!entry) return;
+    this.dropTrackRun();
     this.future.value = this.future.value.slice(0, -1);
     this.past.value = [...this.past.value, { manifest: this.manifest.value, label: entry.label }];
     this.manifest.value = entry.manifest;
@@ -1200,6 +1327,7 @@ export class EditorStore {
     // A layout opening still being played is the layout sheet's, and goes with it.
     if (this.panel.value === 'layout' && panel !== 'layout') this.endAudition();
     if (panel !== 'sound') this.soundReplaceTarget.value = null;
+    if (panel === 'stickers') this.warmFaces();
     // The Sound sheet opens pulled up to most of the screen, over the editor; see `canExpand`.
     if (panel !== this.panel.value) this.sheetExpanded.value = panel === 'sound';
     this.panel.value = panel;
@@ -1454,6 +1582,8 @@ export class EditorStore {
 
   seek(outputMs: number): void {
     const ms = Math.max(0, Math.min(this.totalMs.value, outputMs));
+    // The faces lit on the frame being left are not on the one being gone to, and a look still reading is of the old one.
+    if (ms !== this.playheadMs.value) this.forgetFaces();
     // Moving the playhead with the zoom sheet open is looking at what the zoom does there; see
     // [zoomView]. Only the customer seeks through the store - the player moves its own playhead.
     if (this.panel.value === 'zoom') this.zoomView.value = 'result';
@@ -1927,8 +2057,11 @@ export class EditorStore {
       return null;
     }
     const id = this.newId(layer.kind);
-    // Starting at the very end would make a layer nobody can see; start it at 0 instead.
-    const at = this.playheadMs.value >= this.totalMs.value - 100 ? 0 : Math.round(this.playheadMs.value);
+    // Starting at the very end would make a layer nobody can see; start it at 0 instead. And at the whole
+    // millisecond AT or before the playhead, never the nearest one: a playhead resting where playback
+    // stopped is rarely on a whole millisecond, and a layer that starts the fraction after it is not on the
+    // frame it was added on - not drawn there, and not there to be picked up and put on a face.
+    const at = this.playheadMs.value >= this.totalMs.value - 100 ? 0 : Math.floor(this.playheadMs.value);
     const overlay = { startMs: at, endMs: 0, ...layer, id } as unknown as EditOverlay;
     const pin = layer.kind === 'effect' ? null : this.takePinNext();
     if (
@@ -1940,6 +2073,8 @@ export class EditorStore {
       return null;
     this.select({ kind: 'overlay', id });
     this.haptic('light');
+    // What goes on a face. A sticker's sheet has started the finder already; a photo has no sheet to have.
+    if (layer.kind === 'sticker' || layer.kind === 'image') this.warmFaces();
     return id;
   }
 
@@ -1997,7 +2132,8 @@ export class EditorStore {
     this.pause();
     this.beginGesture();
     const id = this.newId('text');
-    const at = this.playheadMs.value >= this.totalMs.value - 100 ? 0 : Math.round(this.playheadMs.value);
+    // On the frame under the playhead, as [addLayer] has it.
+    const at = this.playheadMs.value >= this.totalMs.value - 100 ? 0 : Math.floor(this.playheadMs.value);
     const overlay: TextOverlay = {
       id,
       kind: 'text',
@@ -2608,10 +2744,16 @@ export class EditorStore {
   private pinNext: { trackId: string; until: number } | null = null;
 
   /** How a run opens the footage it reads: the page's own decoder, or frames made up under test. */
-  openTrackFootage: (uri: string) => Promise<TrackFrameSource> = openTrackFrames;
+  openTrackFootage: OpenTrackFootage = openTrackFrames;
+
+  /** How the page finds faces: the host's finder ([EditorMediaHost.faceFinder]), null where it has none, or one made up under test. */
+  loadFaces: () => Promise<FaceFinder | null> = () => this.host.media.faceFinder?.() ?? Promise.resolve(null);
 
   /** How a run measures a source the preview has not reported the shape of yet: off the file, or made up under test. */
   probeTrackFootage: (uri: string) => Promise<{ width: number; height: number }> = probeMedia;
+
+  /** How a picture the preview has not reported the shape of yet is measured ([measureOver]): by the page's image decoder, or made up under test. */
+  probePicture: (uri: string) => Promise<{ width: number; height: number } | null> = pictureSize;
 
   /** The thing the Track sheet's track follows, at the playhead: its middle and its box on the frame. */
   readonly trackThing = computed(() => {
@@ -2623,6 +2765,18 @@ export class EditorStore {
   noteSourceShape(clipKey: string, aspect: number): void {
     if (!(aspect > 0) || this.sourceShapes.value.get(clipKey) === aspect) return;
     this.sourceShapes.value = new Map(this.sourceShapes.value).set(clipKey, aspect);
+  }
+
+  /**
+   * A source's shape as its own file says it - a look or a fit that has opened it to read a frame, a run
+   * that has measured it - kept where no element playing it has said yet. It is the same shape either way,
+   * the picture's width over its height the right way up, and an element may be a while saying: on a phone,
+   * not until it has a frame to show. Until one of the two has, a video's rectangle stands in for its
+   * picture ([footageUnder]), and a video fitted whole inside a rectangle of another shape is taken to
+   * cover the bars beside it.
+   */
+  private learnSourceShape(clipKey: string, aspect: number): void {
+    if (aspect > 0 && !((this.sourceShapes.peek().get(clipKey) ?? 0) > 0)) this.noteSourceShape(clipKey, aspect);
   }
 
   /**
@@ -2642,6 +2796,7 @@ export class EditorStore {
     this.trackChoosing.value = false;
     this.trackAimMoved.value = false;
     this.trackAim.value = this.heldAim({ cx: 0.5, cy: 0.45, w: DEFAULT_AIM, h: DEFAULT_AIM * this.frameAspect.value });
+    this.lookForFaces();
     this.haptic('light');
   }
 
@@ -2667,6 +2822,8 @@ export class EditorStore {
     this.trackChoosing.value = !followed && this.tracks.value.length > 0;
     this.trackAimMoved.value = false;
     this.trackAim.value = followed ? null : this.aimAround(overlay, at);
+    // A layer sitting on a face is there to follow it: the box goes round the face once it is found.
+    if (!followed && !this.trackChoosing.value) this.lookForFaces(this.trackAim.peek());
     this.haptic('light');
   }
 
@@ -2691,6 +2848,7 @@ export class EditorStore {
     if (trackId === null) {
       this.trackOpen.value = null;
       this.trackAim.value = this.aimAround(overlay, this.playheadMs.value);
+      this.lookForFaces(this.trackAim.peek());
       return;
     }
     if (this.pinToTrack(overlay.id, trackId)) {
@@ -3065,14 +3223,27 @@ export class EditorStore {
     const placed = this.trackAim.peek();
     if (!placed) return;
     this.trackLockOn.value = { x, y, aim: placed, fitted: false };
-    const fitted = await this.fitAimAt(x, y, abort.signal).catch(() => null);
+    const late = (): boolean => seq !== this.trackFitSeq || this.trackAim.peek() !== placed || this.panel.value !== 'track' || !!this.trackRun.value;
+    // The picture the tap was made on. What the tap is answered with is a thing on that frame and on no
+    // other: an answer that lands once the customer has moved on, or an edit has put another frame under the
+    // playhead, is about a picture that is no longer on screen.
+    const at = this.playheadMs.value;
+    const picture = this.trackPicture.peek();
+    const moved = (): boolean => this.playheadMs.value !== at || this.trackPicture.peek() !== picture;
+    // A face under the finger is the thing, and its box the finder's own: nothing to fit by how it moves.
+    const face = await this.faceUnder({ x, y }, abort.signal).catch(() => null);
+    const fitted = face ?? (late() || moved() ? null : await this.fitAimAt(x, y, abort.signal).catch(() => null));
     if (this.trackFitAbort === abort) this.trackFitAbort = null;
-    if (seq !== this.trackFitSeq || this.trackAim.peek() !== placed || this.panel.value !== 'track' || this.trackRun.value) return;
-    if (fitted) this.setTrackAim(fitted);
+    if (late()) return;
+    // Dropped where the picture has changed meanwhile: the box stays the plain one the tap put down, round
+    // the tap, it is nobody's face's, and nothing is left waiting for a fit that will not come.
+    const stale = moved();
+    if (fitted && !stale) this.setTrackAim(fitted);
     const aim = this.trackAim.peek();
     if (!aim) return;
+    this.aimIsFace(aim, stale ? null : face);
     this.trackLockOn.value = { x, y, aim, fitted: true };
-    this.haptic('selection');
+    if (!stale) this.haptic('selection');
   }
 
   /**
@@ -3084,39 +3255,76 @@ export class EditorStore {
    */
   private async fitAimAt(x: number, y: number, signal: AbortSignal): Promise<TrackAim | null> {
     const at = this.playheadMs.value;
-    const under = this.footageUnder({ cx: x, cy: y, w: 0, h: 0 }, at);
-    // A picture is not read as footage, and never moves: the box a thumb wide does for it.
-    if (!under || under.clip.image) return null;
-    const clip = under.clip;
-    const uri = this.trackUri(clip.clipKey);
-    if (!uri) return null;
-    const source = await this.openTrackFootage(uri);
-    try {
-      if (signal.aborted) return null;
-      // Placed by the shape the file reports, which is the shape its frames are read in.
-      const footage = trackedFootage({ clipId: clip.id, clipKey: clip.clipKey, aspect: source.aspect }, this.trackScene.value, at);
-      if (!footage) return null;
-      const output = this.output.value;
-      const tap = footage.map.toSourceAnywhere(x * output.width, y * output.height);
-      if (!(tap.u >= 0 && tap.u <= 1 && tap.v >= 0 && tap.v <= 1)) return null;
-      const frames = await this.fitFrames(source, footage.sourceMs, signal);
-      const box = frames ? fitBoxAt(frames.at, tap.u, tap.v, frames.later) : null;
-      if (!box) return null;
-      const corners = [
-        footage.map.toOutput(box.cx - box.w / 2, box.cy - box.h / 2),
-        footage.map.toOutput(box.cx + box.w / 2, box.cy - box.h / 2),
-        footage.map.toOutput(box.cx + box.w / 2, box.cy + box.h / 2),
-        footage.map.toOutput(box.cx - box.w / 2, box.cy + box.h / 2),
-      ];
-      const x0 = Math.max(0, Math.min(...corners.map(c => c.x)) / output.width);
-      const x1 = Math.min(1, Math.max(...corners.map(c => c.x)) / output.width);
-      const y0 = Math.max(0, Math.min(...corners.map(c => c.y)) / output.height);
-      const y1 = Math.min(1, Math.max(...corners.map(c => c.y)) / output.height);
-      if (!(x1 - x0 > 0) || !(y1 - y0 > 0)) return null;
-      return { cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, w: x1 - x0, h: y1 - y0 };
-    } finally {
-      source.close();
+    const picture = this.trackPicture.peek();
+    const aim = { cx: x, cy: y, w: 0, h: 0 };
+    const moved = (): boolean => signal.aborted || this.playheadMs.value !== at || this.trackPicture.peek() !== picture;
+    // A pass that turns out to have been in the wrong video is one something has said its shape during, so
+    // there are no more passes than there are videos, and one ([pickedStill]).
+    for (let passes = this.seenLayers.value.length + 1; passes > 0; passes--) {
+      await this.measureOver(aim, at);
+      if (moved()) return null;
+      const under = this.footageUnder(aim, at);
+      // A picture is not read as footage, and never moves: the box a thumb wide does for it.
+      if (!under || under.clip.image) return null;
+      const clip = under.clip;
+      const uri = this.trackUri(clip.clipKey);
+      if (!uri) return null;
+      const source = await this.openTrackFootage(uri);
+      try {
+        this.learnSourceShape(clip.clipKey, source.aspect);
+        if (moved()) return null;
+        if (!this.pickedStill(clip, aim, at)) continue;
+        // Placed by the shape the file reports, which is the shape its frames are read in.
+        const footage = trackedFootage({ clipId: clip.id, clipKey: clip.clipKey, aspect: source.aspect }, this.trackScene.value, at);
+        if (!footage) return null;
+        const output = this.output.value;
+        // On the picture the video draws, and nowhere else of its footage: see [pickedStill].
+        const tap = footage.map.toSource(x * output.width, y * output.height);
+        if (!tap) return null;
+        const frames = await this.fitFrames(source, footage.sourceMs, signal);
+        if (moved()) return null;
+        // Asked once more now the frames are read: what is drawn over the tap may have said its shape meanwhile.
+        if (!this.pickedStill(clip, aim, at)) continue;
+        const box = frames ? fitBoxAt(frames.at, tap.u, tap.v, frames.later) : null;
+        if (!box) return null;
+        const corners = [
+          footage.map.toOutput(box.cx - box.w / 2, box.cy - box.h / 2),
+          footage.map.toOutput(box.cx + box.w / 2, box.cy - box.h / 2),
+          footage.map.toOutput(box.cx + box.w / 2, box.cy + box.h / 2),
+          footage.map.toOutput(box.cx - box.w / 2, box.cy + box.h / 2),
+        ];
+        const x0 = Math.max(0, Math.min(...corners.map(c => c.x)) / output.width);
+        const x1 = Math.min(1, Math.max(...corners.map(c => c.x)) / output.width);
+        const y0 = Math.max(0, Math.min(...corners.map(c => c.y)) / output.height);
+        const y1 = Math.min(1, Math.max(...corners.map(c => c.y)) / output.height);
+        if (!(x1 - x0 > 0) || !(y1 - y0 > 0)) return null;
+        return { cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, w: x1 - x0, h: y1 - y0 };
+      } finally {
+        source.close();
+      }
     }
+    return null;
+  }
+
+  /**
+   * Whether `clip`, picked as the video under the middle of `aim` and since opened, is still the video
+   * there. [footageUnder] picks by where a video is DRAWN, and a video that has not said what shape it is
+   * is taken to fill its rectangle. Opening it measures it ([learnSourceShape]), and measured it may not be
+   * under the point at all: the point is on a bar beside its picture, or on the part of its rectangle a
+   * crop leaves empty, and another video's picture shows there. A look at one point that went on in the
+   * video it had opened then read that video's footage where the video draws none - through the part a
+   * crop takes away - and found a face nobody can see, under a face that was there to be seen. So whoever
+   * looks at one point asks this once the video is open, and starts over in the video that is there; and
+   * takes the point into the footage only where the video draws it ([LayerMap.toSource]). A run asks the
+   * same of its box ([startTracking]).
+   *
+   * It is asked after EVERY wait, and not once: whatever else is drawn over the point can say what shape
+   * it is at any moment ([measureOver]), while a frame is still being read as much as before it is. A look
+   * that had asked before its frame was read, and not after, saved its track on a video that was no longer
+   * the picture there by the time the frame was in.
+   */
+  private pickedStill(clip: Pick<EditClip, 'id'>, aim: TrackAim, at: number): boolean {
+    return this.footageUnder(aim, at)?.clip.id === clip.id;
   }
 
   /**
@@ -3152,8 +3360,560 @@ export class EditorStore {
     this.trackFitAbort = null;
     this.trackFitSeq++;
     this.trackLockOn.value = null;
+    this.aimedFace = null;
     this.followTrackPeople(null);
     this.trackPeople.value = 'idle';
+    this.forgetFaces();
+  }
+
+  /* -- faces -------------------------------------------------------------------------------- */
+
+  /**
+   * The videos under the playhead that draw anything, bottom to top: [previewLayers] without a layer wholly
+   * transparent. What is not drawn is not in front of anything: its faces are nobody to put a sticker on,
+   * and it hides none of the faces under it. Which of these is the picture at a point - the one that is
+   * most of what shows there - is [footageUnder]'s to say.
+   */
+  private readonly seenLayers = computed<PreviewVideoLayer[]>(() => this.previewLayers.value.filter(layer => layer.opacity > 0));
+
+  /**
+   * Whether `clip` is on screen at the playhead as one of two clips at once: the post's own clip coming in
+   * under a transition, the one before it still playing out with it. The frame is then neither clip's
+   * picture - each is mixed with the other, and moved, wiped or blurred as the transition has it - so a face
+   * found in either clip's footage is not a face on the frame: none is lit there, a tap there is on no
+   * face, and a box drawn there by hand is followed as the box it is.
+   */
+  private mixed(clip: Pick<EditClip, 'id'>): boolean {
+    return this.previewTransition.value?.clipId === clip.id;
+  }
+
+  /**
+   * Which picture is under the playhead, as far as where its faces are goes: every video that can be seen
+   * there ([seenLayers]), the frame of its footage that is showing, where on the frame it is drawn and how
+   * much of it shows through - and the transition two of the post's clips are on screen in at once, where
+   * there is one. Two moments with the same answer show the same faces in the same places. An edit that
+   * leaves the playhead where it is and puts another picture under it does not - a clip moved, sped up,
+   * trimmed or cropped, a layer made transparent, fainter or brought back, a transition put on or taken off,
+   * or any of those undone.
+   *
+   * Where a video is drawn is read off a square standing in for it, with how it is fitted and cropped beside
+   * it, and NOT off its own shape ([sourceShapes]): the shape is the footage's and never changes, but when
+   * the editor learns it does - a phone's WebView reports it only once it has a frame to show, which can be
+   * after a sticker is already in the hand. Were the shape part of this, learning it would read as another
+   * picture, and the faces a look had just found on this one would be thrown away with nothing to look again.
+   * What the shape does change - which of two videos a point turns out to be on - is asked each time it
+   * matters ([trackFaces], [startTracking]) and never kept from when it was not known.
+   *
+   * Every number here is the number itself, to its last digit, and none is rounded: two pictures that differ
+   * by however little are two pictures. A layer at 49.98% has the clip under it as most of what shows, and
+   * at 50.02% is most of it itself; rounded to a tenth of a percent they were one picture, and a face lit on
+   * the first was still lit on the second.
+   */
+  readonly trackPicture = computed<string>(() => {
+    const at = this.playheadMs.value;
+    const scene = this.trackScene.value;
+    const between = this.previewTransition.value;
+    const layers = this.seenLayers.value.map(layer => {
+      const shown = trackedFootage({ clipId: layer.clipId, clipKey: layer.clipKey, aspect: 1 }, scene, at);
+      const framed = JSON.stringify([layer.crop, layer.fit]);
+      // On no lane of the post: the frame of it alone, and whatever says where it goes.
+      if (!shown) return `${layer.clipId} ${layer.clipKey} ${layer.sourceMs} ${layer.opacity} ${framed} ${JSON.stringify(layer.rect)}`;
+      const corners = [shown.map.toOutput(0, 0), shown.map.toOutput(1, 0), shown.map.toOutput(0, 1)];
+      return `${layer.clipId} ${layer.clipKey} ${shown.sourceMs} ${layer.opacity} ${framed} ${corners.map(c => `${c.x},${c.y}`).join(' ')}`;
+    });
+    if (between) layers.push(`between ${between.from.clipId} ${between.clipId} ${between.transition.kind} ${between.startMs} ${between.durationMs}`);
+    return layers.join('|');
+  });
+
+  /**
+   * What the last look found, with the playhead and the picture it looked at: null with nothing kept. Every
+   * face in every video it searched, whether or not the face shows: which of them do is [trackFaces]'s to
+   * say, each time it is asked.
+   */
+  private readonly facesFound = signal<{ at: number; picture: string; faces: readonly TrackFaceBox[] } | null>(null);
+
+  /** What [trackFaces] last answered: handed back as it is while it is still the answer, so nothing reading it is told of a change that is none. */
+  private facesLit: readonly TrackFaceBox[] = NO_FACES;
+
+  /**
+   * The faces on the picture at the playhead that no track follows yet, once [lookForFaces] has found them:
+   * what the preview lights up under a layer being dragged, and on the Track sheet's frame while a box is
+   * aimed. Empty until a look lands, and again the moment the picture under the playhead is any other than
+   * the one they were found on - the playhead moved, or an edit or an undo put another frame under it where
+   * it stands ([trackPicture]): a face is where it is on one frame, and a box put where it was on another is
+   * on nobody.
+   *
+   * WHICH of the faces a look found are these is worked out here, as it is read, and not once as the look
+   * lands: a face is one of them while its own video is most of what shows at its middle ([footageUnder])
+   * and nothing drawn there can still say otherwise ([unsettled]), is not on screen with another in a
+   * transition ([mixed]), and no track follows the face already. What
+   * says so can change under a look that is still good - a video over the face says what shape it is only
+   * after the look, and turns out not to cover the face at all - and a list sifted when the look landed
+   * would go on leaving that face dark, or lighting one that is no longer the picture there.
+   */
+  readonly trackFaces = computed<readonly TrackFaceBox[]>(() => {
+    const found = this.facesFound.value;
+    if (!found || found.at !== this.playheadMs.value || found.picture !== this.trackPicture.value) return (this.facesLit = NO_FACES);
+    const m = this.manifest.value;
+    const lit = found.faces.filter(face => {
+      const clip = findClip(m, face.source.clipId);
+      return !!clip && !this.mixed(clip) && this.footageUnder(face, found.at)?.clip.id === clip.id && !this.unsettled(face, found.at) && !this.trackedAt(face, found.at, clip);
+    });
+    const was = this.facesLit;
+    if (lit.length === was.length && lit.every((face, i) => face === was[i])) return was;
+    return (this.facesLit = lit.length > 0 ? lit : NO_FACES);
+  });
+
+  /** Counts looks, so one that lands after a newer look, or after the faces were let go, knows it is late. */
+  private faceLookSeq = 0;
+
+  /** What stops a look still reading its frame. */
+  private faceLookAbort: AbortController | null = null;
+
+  /** The playhead the last look was at, and the picture under it then: null with no look kept. */
+  private facesAt: { at: number; picture: string } | null = null;
+
+  /** Layers taken off their track by hand: a face is not offered to one of these again. */
+  private readonly facesDeclined = new Set<string>();
+
+  /**
+   * Looks for the faces on the picture at the playhead ([trackFaces]). A frame of each video on screen is
+   * read and searched, which takes a moment, so the faces land a beat after they are asked for; asking again
+   * calls the earlier look off. Nothing is looked for while a run has the footage, and nothing is found
+   * where the page has no face finder.
+   *
+   * `aim` is the Track sheet's box as it was just put round a layer: where it is still that box when the
+   * faces land, and its middle is on one, the box goes round the face - the layer was put on a face, and
+   * the face is what Track should follow.
+   */
+  lookForFaces(aim: TrackAim | null = null): void {
+    this.forgetFaces();
+    if (this.trackRun.value) return;
+    const seq = this.faceLookSeq;
+    const abort = new AbortController();
+    this.faceLookAbort = abort;
+    const at = this.playheadMs.value;
+    const picture = this.trackPicture.peek();
+    this.facesAt = { at, picture };
+    void this.facesOnFrame(abort.signal)
+      .catch(() => [] as TrackFaceBox[])
+      .then(faces => {
+        if (seq !== this.faceLookSeq) return;
+        this.faceLookAbort = null;
+        if (faces.length === 0) return;
+        // Kept with the picture they are on: one that moved or changed while the look read shows none of them.
+        this.facesFound.value = { at, picture, faces };
+        if (!aim || this.trackAim.peek() !== aim || this.panel.value !== 'track' || this.trackRun.value) return;
+        const face = this.trackFaceAt(aim.cx, aim.cy);
+        if (face) this.aimTrackAtFace(face, { x: aim.cx, y: aim.cy });
+      });
+  }
+
+  /** The faces let go of: the frame they were found on is being left, or whoever asked has no more use for them. */
+  forgetFaces(): void {
+    this.faceLookSeq++;
+    this.faceLookAbort?.abort();
+    this.faceLookAbort = null;
+    this.facesAt = null;
+    if (this.facesFound.peek()) this.facesFound.value = null;
+  }
+
+  /** Looks for the faces again where the picture is not the one the last look was at: a box aimed on another frame, or the frame under it changed by an edit. */
+  refreshFaces(): void {
+    const looked = this.facesAt;
+    if (!looked || looked.at !== this.playheadMs.value || looked.picture !== this.trackPicture.peek()) this.lookForFaces();
+  }
+
+  /**
+   * The face of [trackFaces] a layer with its middle at frame point (`x`, `y`) lands on, or null: one whose
+   * box the point is in or just past ([FACE_REACH]) - a sticker over a face is rarely let go dead on its
+   * nose - and of two the nearer. `strict` takes only a point inside the box itself, which is what a tap is.
+   */
+  trackFaceAt(x: number, y: number, strict = false): TrackFaceBox | null {
+    const aspect = this.frameAspect.value;
+    // The shorter side as fractions of the width and of the height, so the least reach is as wide as it is tall.
+    const leastX = strict ? 0 : FACE_REACH_MIN * Math.min(1, 1 / aspect);
+    const leastY = strict ? 0 : FACE_REACH_MIN * Math.min(1, aspect);
+    const reach = strict ? 0 : FACE_REACH;
+    let best: TrackFaceBox | null = null;
+    let nearest = Infinity;
+    for (const face of this.trackFaces.value) {
+      if (Math.abs(x - face.cx) > face.w / 2 + Math.max(reach * face.w, leastX)) continue;
+      if (Math.abs(y - face.cy) > face.h / 2 + Math.max(reach * face.h, leastY)) continue;
+      // In heights of the frame, so a step across weighs what a step down does.
+      const d = Math.hypot((x - face.cx) * aspect, y - face.cy);
+      if (d < nearest) {
+        nearest = d;
+        best = face;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Whether layer `id`, dragged over the picture, is offered the faces on it to follow: a sticker or a photo,
+   * which are what goes ON a face, and not one whose tracking was taken off by hand. Never while the Track
+   * sheet has the frame.
+   */
+  offersFaces(id: string): boolean {
+    if (this.panel.value === 'track' || this.trackRun.value || this.facesDeclined.has(id)) return false;
+    const kind = findOverlay(this.manifest.value, id)?.kind;
+    return kind === 'sticker' || kind === 'image';
+  }
+
+  /**
+   * A layer dragged on the frame and let go on face `faceId` of [trackFaces]: the move ends as a step of its
+   * own, and the face is followed from this frame - the Track sheet opens with the run already going, and
+   * the layer is pinned to the face where the finger left it once the run lands. Whether a run started.
+   */
+  dropOnFace(overlayId: string, faceId: string): boolean {
+    const face = this.trackFaces.value.find(f => f.id === faceId) ?? null;
+    this.endGesture('Move');
+    return face ? this.followFace(overlayId, face) : false;
+  }
+
+  /**
+   * A layer let go on the picture with no face lit under it, looked at once more: at the layer's own middle,
+   * for a face the whole frame's search could not have lit - one too small for it, or a search still reading
+   * when the finger lifted. Followed where there is one, and the post has not moved on since the finger did.
+   */
+  async followFaceUnder(overlayId: string): Promise<void> {
+    if (!this.offersFaces(overlayId)) return;
+    const overlay = findOverlay(this.manifest.value, overlayId);
+    // One that follows a track already was only moved against it.
+    if (!overlay || overlay.follow) return;
+    const total = this.totalMs.value;
+    const at = this.playheadMs.value;
+    if (!isOverlayVisibleAt(overlay, at, total)) return;
+    const was = this.manifest.value;
+    const abort = new AbortController();
+    const face = await this.faceUnder({ x: overlay.cx, y: overlay.cy }, abort.signal).catch(() => null);
+    if (!face || this.manifest.value !== was || this.playheadMs.value !== at || this.panel.value !== null || this.playing.value) return;
+    const sel = this.selection.value;
+    if (!(sel?.kind === 'overlay' && sel.id === overlayId)) return;
+    this.followFace(overlayId, face);
+  }
+
+  /**
+   * The box round a face the customer tapped on the Track sheet's frame ([trackFaceAt]): the face's own,
+   * locking on from the tap, as a person's does ([aimTrackAtPerson]).
+   */
+  aimTrackAtFace(face: TrackAim & { source?: TrackFaceSource; seen?: FramePoint }, tap: { x: number; y: number }): void {
+    if (this.panel.value !== 'track' || this.trackRun.value || this.trackChoosing.value) return;
+    this.trackFitAbort?.abort();
+    this.trackFitAbort = null;
+    this.trackFitSeq++;
+    this.setTrackAim({ cx: face.cx, cy: face.cy, w: face.w, h: face.h });
+    const aim = this.trackAim.peek();
+    if (!aim) return;
+    this.aimIsFace(aim, face);
+    this.trackLockOn.value = { x: within(tap.x, 0, 1), y: within(tap.y, 0, 1), aim, fitted: true };
+    this.haptic('selection');
+  }
+
+  /**
+   * The face the Track sheet's box was put round by a tap, with the box as it was put and the picture it was
+   * put on: null where the box is not a face's. While the box is still that box on that picture, a run from
+   * it follows that face or nothing, as a sticker let go on the face does. Moved or sized by hand, or with
+   * another frame under it, it is a box like any other and is followed as whatever is in it.
+   */
+  private aimedFace: { aim: TrackAim; source: TrackFaceSource; seen: FramePoint; at: number; picture: string } | null = null;
+
+  /**
+   * Says the Track sheet's box `aim` is the box of `face`, on the picture at the playhead; null says it is
+   * nobody's. Kept with where the face was found ([FaceAim.seen]), which is where its video has to be the
+   * picture for a run to follow it as that face.
+   */
+  private aimIsFace(aim: TrackAim, face: (TrackAim & { source?: TrackFaceSource; seen?: FramePoint }) | null): void {
+    const source = face?.source;
+    this.aimedFace = face && source ? { aim, source, seen: face.seen ?? { x: face.cx, y: face.cy }, at: this.playheadMs.value, picture: this.trackPicture.peek() } : null;
+  }
+
+  /** The face `aim` is still the box of ([aimedFace]), with where it was found, or null. */
+  private faceAimedAt(aim: TrackAim): { source: TrackFaceSource; seen: FramePoint } | null {
+    const aimed = this.aimedFace;
+    return aimed && aimed.aim === aim && aimed.at === this.playheadMs.value && aimed.picture === this.trackPicture.peek() ? aimed : null;
+  }
+
+  /**
+   * Follows the face in `face` - its box on the frame at the playhead - for layer `overlayId`: the Track
+   * sheet opened on the layer with its run already going, as if the customer had opened Track, put the box on
+   * the face and tapped Track. Whether the run started.
+   */
+  private followFace(overlayId: string, face: FaceAim): boolean {
+    const overlay = findOverlay(this.manifest.value, overlayId);
+    if (!overlay || overlay.kind === 'effect' || this.trackRun.value) return false;
+    if (this.tracks.value.length >= MAX_TRACKS) {
+      this.showToast(`You can track up to ${MAX_TRACKS} things`);
+      this.haptic('warning');
+      return false;
+    }
+    this.pause();
+    const sel = this.selection.value;
+    if (!(sel?.kind === 'overlay' && sel.id === overlayId)) this.select({ kind: 'overlay', id: overlayId });
+    this.openPanel('track');
+    this.trackOpen.value = null;
+    this.trackChoosing.value = false;
+    this.trackAimMoved.value = false;
+    // The face's own box, not held to a fingertip's size: it is where the run looks for the face, not a thing to drag.
+    this.trackAim.value = { cx: within(face.cx, 0, 1), cy: within(face.cy, 0, 1), w: within(face.w, 0.005, 1), h: within(face.h, 0.005, 1) };
+    this.facesDeclined.delete(overlayId);
+    void this.startTracking({ face: face.source, seen: face.seen ?? { x: face.cx, y: face.cy } });
+    // Read by the run as it started: the faces of this frame have done what they were found for.
+    this.forgetFaces();
+    return true;
+  }
+
+  /**
+   * The faces in the videos on the picture at the playhead, each as a box on the frame: every video that can
+   * be seen searched ([seenLayers]), the front-most first, and every face in it kept - one behind another
+   * video as much as one in the open, since which of them show is [trackFaces]'s to say and can change while
+   * the faces are still where they were found. A clip on screen with another in a transition is not searched
+   * at all ([mixed]): no face of it is one on the frame.
+   */
+  private async facesOnFrame(signal: AbortSignal): Promise<TrackFaceBox[]> {
+    const at = this.playheadMs.value;
+    const m = this.manifest.value;
+    const out: TrackFaceBox[] = [];
+    const looked = new Set<string>();
+    for (const layer of [...this.seenLayers.value].reverse()) {
+      if (looked.has(layer.clipId)) continue;
+      looked.add(layer.clipId);
+      const clip = findClip(m, layer.clipId);
+      if (!clip || this.mixed(clip)) continue;
+      for (const box of await this.facesOf(clip, at, signal)) {
+        if (box) out.push({ ...box, id: `face-${out.length + 1}` });
+      }
+    }
+    // Every video searched has been measured by being opened. A picture is never opened as footage, and
+    // which of the faces show depends on its shape as much: one that was taken to fill its rectangle while
+    // the faces were lit, and said later that it does not, turned over which video is the picture under
+    // it. So the pictures on screen are measured before the faces land, and the faces are lit once.
+    for (const layer of this.seenLayers.value) {
+      const clip = findClip(m, layer.clipId);
+      if (clip?.image && !signal.aborted) await this.measure(clip);
+    }
+    return out;
+  }
+
+  /** The frame last searched whole for faces, and what was found on it: see [facesOf]. */
+  private facesKept: { clipKey: string; sourceMs: number; width: number; height: number; faces: FoundFace[]; looks: Float32Array[] } | null = null;
+
+  /**
+   * The faces in `clip`'s picture at output instant `at`, each as its box on the frame. The search is kept
+   * with the frame it was made on, so a sticker picked up again on the same frame - nudged, let go, nudged
+   * again - is not what reads and searches that frame a second time: only where the faces are on the frame
+   * is worked out again, since the clip may have been cropped or moved since.
+   */
+  private async facesOf(clip: EditClip, at: number, signal: AbortSignal): Promise<(FaceAim | null)[]> {
+    const shape = this.sourceShapes.value.get(clip.clipKey) ?? 0;
+    const shown = shape > 0 ? trackedFootage({ clipId: clip.id, clipKey: clip.clipKey, aspect: shape }, this.trackScene.value, at) : null;
+    const kept = this.facesKept;
+    if (shown && kept && kept.clipKey === clip.clipKey && Math.abs(kept.sourceMs - shown.sourceMs) < 1) {
+      return kept.faces.map((face, i) => this.faceOnFrame(face, kept, shown, kept.looks[i]));
+    }
+    const found = await this.withFaceFrame(clip, at, signal, async (finder, frame, footage) => {
+      // Called off between looks as well as between frames: a search nobody wants any more lets go of its
+      // decoder at once, which the run a drop starts is about to need.
+      const faces = await facesIn(finder, frame, () => {
+        if (signal.aborted) throw new Error('stopped');
+        return nextFrame();
+      });
+      // How each looked on this frame, kept with it: what tells the one that is picked from one that overlaps it.
+      const looks = faces.map(face => faceLook(frame, face));
+      this.facesKept = { clipKey: clip.clipKey, sourceMs: footage.sourceMs, width: frame.width, height: frame.height, faces, looks };
+      return faces.map((face, i) => this.faceOnFrame(face, frame, footage, looks[i]));
+    });
+    return found ?? [];
+  }
+
+  /**
+   * The face at frame point `point` (fractions) on the picture at the playhead, as its box on the frame, or
+   * null: one [lookForFaces] found there, and failing that one looked for at the point itself, which finds a
+   * face too small for the whole frame's search. Looked for in the video under the point, as that video
+   * turns out to be once it is open and measured ([pickedStill]).
+   */
+  private async faceUnder(point: { x: number; y: number }, signal: AbortSignal): Promise<FaceAim | null> {
+    const known = this.trackFaceAt(point.x, point.y, true);
+    if (known) return known;
+    const at = this.playheadMs.value;
+    const picture = this.trackPicture.peek();
+    const aim = { cx: point.x, cy: point.y, w: 0, h: 0 };
+    const output = this.output.value;
+    const moved = (): boolean => signal.aborted || this.playheadMs.value !== at || this.trackPicture.peek() !== picture;
+    // A pass that turns out to have been in the wrong video is one something has said its shape during, so
+    // there are no more passes than there are videos, and one ([pickedStill]).
+    for (let passes = this.seenLayers.value.length + 1; passes > 0; passes--) {
+      await this.measureOver(aim, at);
+      if (moved()) return null;
+      const under = this.footageUnder(aim, at);
+      // Two clips on screen at once: what is under the point is neither one's picture, and no face of either.
+      if (!under || this.mixed(under.clip)) return null;
+      const clip = under.clip;
+      let picked = true;
+      const found = await this.withFaceFrame(
+        clip,
+        at,
+        signal,
+        (finder, frame, footage) => {
+          // On the picture the video draws, and nowhere else of its footage: see [pickedStill].
+          const tap = footage.map.toSource(point.x * output.width, point.y * output.height);
+          if (!tap) return null;
+          const face = faceAt(finder, frame, tap.u * frame.width, tap.v * frame.height);
+          return face ? this.faceOnFrame(face, frame, footage, faceLook(frame, face)) : null;
+        },
+        () => (picked = this.pickedStill(clip, aim, at)),
+      );
+      if (moved()) return null;
+      // Asked once more now the frame is read: what is drawn over the point may have said its shape meanwhile.
+      // And a face is handed back only where nothing can turn the answer over later ([unsettled]).
+      if (picked && this.pickedStill(clip, aim, at)) return found && !this.unsettled(aim, at) ? { ...found, seen: point } : null;
+    }
+    return null;
+  }
+
+  /**
+   * One frame of `clip`'s footage, the one on screen at output instant `at`, handed to `read` with the face
+   * finder and how the clip is framed there. Null for a picture, which is not read as footage, where the
+   * page has no finder, and where the footage will not read - and where `picked`, asked once the footage is
+   * open and measured, says the clip is not the one to read after all. Always closes what it opened, as a
+   * fit does: a decoder held open is one a run cannot have.
+   */
+  private async withFaceFrame<T>(
+    clip: EditClip,
+    at: number,
+    signal: AbortSignal,
+    read: (finder: FaceFinder, frame: LumaFrame, footage: Footage) => T | Promise<T>,
+    picked?: () => boolean,
+  ): Promise<T | null> {
+    if (clip.image) return null;
+    const uri = this.trackUri(clip.clipKey);
+    if (!uri) return null;
+    const finder = await this.loadFaces().catch(() => null);
+    if (!finder || signal.aborted) return null;
+    const source = await this.openTrackFootage(uri, FACE_LOOK_EDGE);
+    try {
+      // What shape it is, where its element has yet to say: which of the faces found show depends on it.
+      this.learnSourceShape(clip.clipKey, source.aspect);
+      if (signal.aborted) return null;
+      // Whoever picked this video by where it is drawn is asked again now that it is measured, before a
+      // frame of it is read: `picked` says no where it turns out not to be the one ([pickedStill]).
+      if (picked && !picked()) return null;
+      const footage = trackedFootage({ clipId: clip.id, clipKey: clip.clipKey, aspect: source.aspect }, this.trackScene.value, at);
+      if (!footage) return null;
+      for await (const frame of source.frames(footage.sourceMs, footage.sourceMs, signal)) {
+        // Awaited before the footage is let go: a search still reading its frame reads one that is still there.
+        return await read(finder, { width: source.width, height: source.height, data: frame.luma }, footage);
+      }
+      return null;
+    } finally {
+      source.close();
+    }
+  }
+
+  /**
+   * A found face's box taken through its clip's framing onto the frame, as fractions of it and held to it,
+   * with the face it is the box of ([TrackFaceSource]): null off the frame.
+   */
+  private faceOnFrame(face: FoundFace, frame: { width: number; height: number }, footage: Footage, look?: Float32Array): FaceAim | null {
+    const output = this.output.value;
+    const u0 = (face.cx - face.w / 2) / frame.width;
+    const u1 = (face.cx + face.w / 2) / frame.width;
+    const v0 = (face.cy - face.h / 2) / frame.height;
+    const v1 = (face.cy + face.h / 2) / frame.height;
+    const corners = [footage.map.toOutput(u0, v0), footage.map.toOutput(u1, v0), footage.map.toOutput(u1, v1), footage.map.toOutput(u0, v1)];
+    const x0 = Math.max(0, Math.min(...corners.map(c => c.x)) / output.width);
+    const x1 = Math.min(1, Math.max(...corners.map(c => c.x)) / output.width);
+    const y0 = Math.max(0, Math.min(...corners.map(c => c.y)) / output.height);
+    const y1 = Math.min(1, Math.max(...corners.map(c => c.y)) / output.height);
+    if (!(x1 - x0 > 0.005) || !(y1 - y0 > 0.005)) return null;
+    const source: TrackFaceSource = { clipId: footage.clip.id, cx: face.cx / frame.width, cy: face.cy / frame.height, w: face.w / frame.width, h: face.h / frame.height };
+    if (look) source.look = look;
+    if (face.eyes) {
+      source.eyes = [
+        { x: face.eyes[0].x / frame.width, y: face.eyes[0].y / frame.height },
+        { x: face.eyes[1].x / frame.width, y: face.eyes[1].y / frame.height },
+      ];
+    }
+    return { cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, w: x1 - x0, h: y1 - y0, source };
+  }
+
+  /**
+   * Whether the thing `track` follows is on the picture at the playhead to be seen: its own footage is most
+   * of what shows under the thing's middle ([footageUnder]), and is not on screen with another clip in a
+   * transition ([mixed]). A thing on a layer at no opacity, behind another picture or under one that shows
+   * more than it does, is not one to light up on the frame for a layer to be let go on: it would take the
+   * drop from the face that is there to be seen, and pin the layer to something nobody is looking at. It is
+   * still a track of the post, and can be pinned to from the Track sheet.
+   */
+  trackThingSeen(track: EditTrack): boolean {
+    const at = this.playheadMs.value;
+    const scene = this.trackScene.value;
+    const footage = trackedFootage(track, scene, at);
+    if (!footage || this.mixed(footage.clip)) return false;
+    const thing = trackedThingAt(track, scene, at);
+    if (!thing) return this.seenLayers.value.some(layer => layer.clipId === footage.clip.id);
+    return this.footageUnder({ cx: thing.cx, cy: thing.cy, w: 0, h: 0 }, at)?.clip.id === footage.clip.id;
+  }
+
+  /**
+   * Whether a track already follows the thing in `box` of `clip` at output instant `at`: a track whose own
+   * footage on screen at that instant is this very clip, and whose thing's middle is inside the box there.
+   * One that follows something in the same place on another video follows something else - and so does one
+   * on the SAME video used a second time, as a layer over this one: that copy is another clip, showing
+   * another moment of the footage, and its track says nothing of the face in this one.
+   */
+  private trackedAt(box: TrackAim, at: number, clip: EditClip): boolean {
+    const scene = this.trackScene.value;
+    for (const track of this.tracks.value) {
+      if (track.clipKey !== clip.clipKey || trackedFootage(track, scene, at)?.clip.id !== clip.id) continue;
+      if (!trackStretches(track, scene.manifest).some(stretch => at >= stretch.startMs && at <= stretch.endMs)) continue;
+      const thing = trackedThingAt(track, scene, at);
+      if (thing && Math.abs(thing.cx - box.cx) <= box.w / 2 && Math.abs(thing.cy - box.cy) <= box.h / 2) return true;
+    }
+    return false;
+  }
+
+  /** Whether the face finder has been started ahead of its first use, or is about to be. */
+  private facesWarm = false;
+
+  /**
+   * The face finder started ahead of its first use, once: so the faces light up the moment a sticker is
+   * picked up, rather than a beat into the drag.
+   *
+   * WHEN matters more than that it is. Starting the finder holds the page's thread while its WebAssembly
+   * is set up - half a second in the editor on a CPU slowed four times, measured, which is the nearest thing
+   * to a slow phone it has been measured on - and a screen that stops for that long as a sticker lands, or
+   * under a finger dragging one, is felt. So it is
+   * started when the stickers' sheet opens, after the sheet has come up and in a moment the page is idle:
+   * somebody reading a grid of stickers does not see it. Not tried again while it is there; tried again
+   * the next time where it was not - a phone still fetching the finder's files answers none yet.
+   */
+  private warmFaces(): void {
+    if (this.facesWarm) return;
+    this.facesWarm = true;
+    const start = (): void => {
+      void this.loadFaces()
+        .catch(() => null)
+        .then(finder => {
+          if (!finder) this.facesWarm = false;
+        });
+    };
+    const whenIdle = (globalThis as { requestIdleCallback?: (run: () => void, options?: { timeout: number }) => unknown }).requestIdleCallback;
+    setTimeout(() => (whenIdle ? whenIdle(start, { timeout: 1500 }) : start()), FACES_WARM_AFTER_MS);
+  }
+
+  /** The face finder for a run, or null: waited for no longer than [FACES_WAIT_MS], so a slow download holds no run up. */
+  private async facesForRun(): Promise<FaceFinder | null> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<null>(resolve => {
+      timer = setTimeout(() => resolve(null), FACES_WAIT_MS);
+    });
+    try {
+      return await Promise.race([this.loadFaces().catch(() => null), late]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** Back to the track's own box: the fix the customer started, put down. */
@@ -3172,19 +3932,51 @@ export class EditorStore {
    * The finished track goes on as ONE step, and plays back once so the customer sees the thing followed
    * without reaching for Play. Stopped - by Stop, or by the sheet closing under it, which is the customer
    * being done - it keeps what was found.
+   *
+   * `expect.face` is the face the box is known to be the box of - a sticker was let go on it - and a box put
+   * round a face by a tap, and not touched since, names its own ([aimedFace]). The run's row is then named
+   * for a face from its first moment rather than once its first frame has been read, and the run follows
+   * THAT face or nothing ([TrackRunRequest.faceOnly]): it is handed the face's own box in its footage, and
+   * where its first frame does not find a face sitting there, nothing goes on the post and the customer is
+   * told - rather than the layer pinned to a box that follows a patch of picture, or to somebody else whose
+   * face overlaps the one that was picked. `expect.seen` is where on the frame that face was found: the
+   * face's own video has to be the picture there, and go on being, for the run to keep what it finds.
    */
-  async startTracking(): Promise<void> {
+  async startTracking(expect: { face?: TrackFaceSource; seen?: FramePoint } = {}): Promise<void> {
     // Four corners on a flat surface, or a surface track shown: the surface's own run.
     if (this.trackAimKind.peek() === 'surface' || isSurfaceTrack(this.trackShown.peek())) return this.startSurfaceTracking();
     // A tap's fit still reading its two frames: waited for, so the run follows the fitted box rather than
     // the thumb-wide one put down while the fit reads - and the tap on Track is not lost meanwhile.
-    for (const until = performance.now() + FIT_WAIT_MS; this.trackLockOn.peek()?.fitted === false && performance.now() < until; ) {
-      await new Promise(resolve => setTimeout(resolve, 30));
+    //
+    // The press is held for THAT fit, on the box and the picture Track was pressed on, and for nothing
+    // else. Whatever happens to either meanwhile wins over it, as it wins over the fit itself: the playhead
+    // moved or an edit put another picture under it, the box dragged or put down again by another tap, the
+    // sheet shut. The press is then about a box on a picture that is no longer on screen, and starts
+    // nothing - picked up again where the wait ends, it followed whatever the box happened to be over on
+    // the picture the customer had moved to, as a face of a clip Track was never pressed on.
+    const fit = this.trackFitAbort;
+    if (fit) {
+      const taps = this.trackFitSeq;
+      const put = this.trackAim.peek();
+      const pressedAt = this.playheadMs.value;
+      const pressedOn = this.trackPicture.peek();
+      for (const until = performance.now() + FIT_WAIT_MS; this.trackFitAbort === fit && performance.now() < until;) {
+        await new Promise(resolve => setTimeout(resolve, 30));
+      }
+      if (taps !== this.trackFitSeq || this.panel.value !== 'track' || this.playheadMs.value !== pressedAt || this.trackPicture.peek() !== pressedOn) return;
+      // Still reading after all that: the box the tap put down, where it is still that one. Landed: the
+      // box the fit left, which a fit dropped for a box moved under it never says it is.
+      const landed = this.trackLockOn.peek();
+      if (this.trackFitAbort === fit ? this.trackAim.peek() !== put : !landed?.fitted || landed.aim !== this.trackAim.peek()) return;
     }
     const aim = this.shownAim();
     const fixing = this.trackShown.value;
     if (!aim || this.trackRun.value || this.trackChoosing.value) return;
     if (fixing && !this.trackAimMoved.value) return;
+    const aimed = expect.face ? null : this.faceAimedAt(aim);
+    const face = expect.face ?? aimed?.source ?? null;
+    // Where the face was found on the frame, which is where its video has to be the picture.
+    const seen = expect.face ? expect.seen : aimed?.seen;
     const overlay = fixing ? null : this.trackLayer.value;
     if (overlay?.kind === 'effect') return;
     if (!fixing && this.tracks.value.length >= MAX_TRACKS) {
@@ -3196,7 +3988,11 @@ export class EditorStore {
     this.endAudition();
     const at = this.playheadMs.value;
     const m = this.manifest.value;
-    const under = this.footageUnder(aim, at);
+    // A picked face is in ONE video, and is followed there or not at all. The video under the middle of its
+    // box can be another - a small one lying over the face's nose, with the rest of the face showing round
+    // it, or one that has become most of what shows there since the face was lit - and a run sent to that
+    // one would follow whatever it has in the same place, as the face that was picked.
+    const under = face ? this.footageOf(face.clipId) : this.footageUnder(aim, at);
     if (!under) {
       this.showToast('Put the box on the video');
       this.haptic('warning');
@@ -3208,11 +4004,45 @@ export class EditorStore {
       this.haptic('warning');
       return;
     }
+    // Read now, on the frame the box was put on: the playhead is free to move while the run is got ready.
+    const between = this.mixed(clip);
     const uri = this.trackUri(clip.clipKey);
     const trackId = fixing?.id ?? null;
     const overlayId = overlay?.id ?? null;
-    const land = (found: TrackRunResult, reveal: boolean): void =>
-      trackId ? this.landFix(trackId, at, found, reveal) : this.landNewTrack(overlayId, at, found, reveal);
+    // What the run stands on: the point of the frame at which this clip has to be the picture - the middle
+    // of a box, and for a face where the face was found - for as long as the picture is the one it started
+    // on. It is asked when the run starts, again once everything drawn over that point has been measured,
+    // and again before anything is kept, since any of it can say what shape it is while the run is going.
+    const claim = face ? (seen ? { cx: seen.x, cy: seen.y, w: 0, h: 0 } : null) : aim;
+    const picked = (): boolean => !claim || this.footageUnder(claim, at)?.clip.id === clip.id;
+    // The picture there, and for good: nothing drawn there that has yet to say its shape could make it another ([unsettled]).
+    const holds = (): boolean => picked() && !(claim && this.unsettled(claim, at));
+    const still = (): boolean => this.playheadMs.value === at && this.manifest.value === m;
+    // The run turns out to be on a video that is not the picture there: nothing of it is kept. A box is
+    // followed again, in the video that is - one a tap put round a face being a box like any other by then -
+    // and a face that was picked is followed as that face or not at all. Where which video is the picture
+    // there cannot be told yet, nothing is followed again either: it would be no surer the second time.
+    const elsewhere = (): void => {
+      const open = !!claim && this.unsettled(claim, at);
+      if (fixing || expect.face || open) {
+        this.showToast(expect.face ? 'Face not followed. Try another frame' : open ? 'Not tracked. Try again' : 'Put the box on the tracked video');
+        this.haptic('warning');
+        return;
+      }
+      if (face) this.aimedFace = null;
+      void this.startTracking();
+    };
+    const land = (found: TrackRunResult, reveal: boolean): void => {
+      // Asked only where the picture is still the one the run started on: a run lands wherever the playhead
+      // has got to, and what is under the box on another picture says nothing about this one.
+      if (still() && !holds()) {
+        // Stopped, or the sheet shut: the customer is done, and nothing is started behind them.
+        if (reveal) elsewhere();
+        return;
+      }
+      if (trackId) this.landFix(trackId, at, found, reveal);
+      else this.landNewTrack(overlayId, at, found, reveal);
+    };
 
     // The run is under way from the tap, before anything is waited for: Stop, or the sheet shutting, while
     // the clip is still being measured calls it off - rather than a run starting later behind a shut sheet -
@@ -3220,9 +4050,12 @@ export class EditorStore {
     const abort = new AbortController();
     const session = { abort, found: (): TrackRunResult | null => null, land: (found: TrackRunResult) => land(found, false) };
     this.trackSession = session;
-    const view: TrackRunView = { trackId, overlayId, clipId: clip.id, clipKey: clip.clipKey, outputMs: at, mode: trackId ? 'fix' : 'new', progress: 0 };
+    let view: TrackRunView = { trackId, overlayId, clipId: clip.id, clipKey: clip.clipKey, outputMs: at, mode: trackId ? 'fix' : 'new', progress: 0 };
+    if (face) view.face = true;
     this.trackRun.value = view;
     this.trackLive.value = null;
+    // The faces lit on this frame have been read for the last time: the box is what the run follows.
+    this.forgetFaces();
     const giveUp = (message?: string): void => {
       if (this.trackSession !== session) return;
       this.endTrackRun();
@@ -3231,11 +4064,31 @@ export class EditorStore {
       this.haptic('warning');
     };
 
+    // The clip was taken for the picture at that point with whatever was known of the shapes of all that is
+    // drawn over it, each rectangle standing in for a picture nothing had said the shape of ([footageUnder]).
+    // They are measured now ([measureOver]), this clip among them, and the point may turn out to be on a bar
+    // beside this clip's picture, or under a layer that does not reach it after all, with another video the
+    // picture there: this run is then on the wrong one, and gives way - or is dropped, where the post has
+    // moved on while they were measured.
+    if (claim) {
+      await this.measureOver(claim, at);
+      if (this.trackSession !== session) return;
+    }
     let aspect = fixing?.aspect ?? this.sourceShapes.value.get(clip.clipKey) ?? 0;
     if (!(aspect > 0) && !clip.image && uri) {
       const probed = await this.probeTrackFootage(uri).catch(() => null);
       if (this.trackSession !== session) return;
       aspect = probed && probed.width > 0 && probed.height > 0 ? probed.width / probed.height : 0;
+    }
+    // A track knows the shape of its own footage, and a file just measured has said it: known from here on.
+    if (!clip.image) this.learnSourceShape(clip.clipKey, aspect);
+    // A video that will not be measured is not followed at all, which is said below: here it is only asked where it is.
+    const blind = !(aspect > 0) && !clip.image;
+    if (!(blind ? picked() : holds())) {
+      const here = still();
+      this.endTrackRun();
+      if (here) elsewhere();
+      return;
     }
     if (!(aspect > 0)) aspect = clip.image ? this.frameAspect.value : 0;
     if (!(aspect > 0) || (!clip.image && !uri)) {
@@ -3264,7 +4117,9 @@ export class EditorStore {
       giveUp('Put the box on the video');
       return;
     }
-    const box = { cx: (u0 + u1) / 2, cy: (v0 + v1) / 2, w: u1 - u0, h: v1 - v0 };
+    // A picked face's own box, as the finder drew it in this clip, which is the face's own ([footageOf]): the
+    // box round it on the frame, taken back into the footage, is bigger than the face on a clip that is turned.
+    const box = face ? { cx: face.cx, cy: face.cy, w: face.w, h: face.h } : { cx: (u0 + u1) / 2, cy: (v0 + v1) / 2, w: u1 - u0, h: v1 - v0 };
 
     // The stretch to follow it through: a new track from a layer, the layer's time on screen inside the
     // segment; any other run, the whole segment - its transition tail included, where the clip plays on
@@ -3299,6 +4154,12 @@ export class EditorStore {
       return;
     }
 
+    // With a finder, a box on a face is followed as that face: the run's first frame says which it is. Not
+    // where the clip is on screen with another in a transition: a face its footage has there is not one the
+    // customer drew the box round, on a frame that is two clips at once.
+    const faces = between ? null : await this.facesForRun();
+    if (this.trackSession !== session) return;
+
     this.haptic('light');
     let shownAt = -Infinity;
     const run = startTrackRun(
@@ -3312,6 +4173,9 @@ export class EditorStore {
         toMs: Math.max(toMs, anchorMs),
         direction: 'both',
         ...(fixing ? { rejoin: this.rejoinTest(fixing) } : {}),
+        ...(faces ? { faces } : {}),
+        // How the picked face looked goes with its own box.
+        ...(face ? { faceOnly: true, ...(face.look ? { faceLook: face.look, ...(face.eyes ? { faceEyes: face.eyes } : {}) } : {}) } : {}),
       },
       live => {
         if (this.trackSession !== session) return;
@@ -3321,7 +4185,13 @@ export class EditorStore {
           this.trackLive.value = live;
         }
         const progress = Math.floor(live.progress * 100) / 100;
-        if (progress !== this.trackRun.peek()?.progress) this.trackRun.value = { ...view, progress };
+        // What the run turned out to follow, where that is not what its row was named for.
+        if (live.face !== !!view.face) {
+          const { face: _was, ...rest } = view;
+          view = live.face ? { ...rest, face: true } : rest;
+        }
+        const shown = this.trackRun.peek();
+        if (progress !== shown?.progress || !!shown?.face !== !!view.face) this.trackRun.value = { ...view, progress };
       },
       abort.signal,
       this.openTrackFootage,
@@ -3341,7 +4211,8 @@ export class EditorStore {
     if (this.trackSession !== session) return;
     this.endTrackRun();
     if (!outcome.result) {
-      this.showToast('Nothing to follow in this box. Try a bigger one');
+      // A picked face is followed as that face or not at all: said as a face the run lost at once is.
+      this.showToast(face ? 'Face not followed. Try another frame' : 'Nothing to follow in this box. Try a bigger one');
       this.haptic('warning');
       return;
     }
@@ -3375,16 +4246,27 @@ export class EditorStore {
    * reaching for Play.
    */
   private landNewTrack(overlayId: string | null, outputMs: number, found: TrackRunResult, reveal: boolean): void {
+    const face = found.kind === 'face';
+    if (face && !this.faceFollowed(found)) {
+      // Said of a run that ended by itself. One the customer stopped this early is theirs to have stopped.
+      if (reveal) {
+        this.showToast('Face not followed. Try another frame');
+        this.haptic('warning');
+      }
+      return;
+    }
     const id = this.newId('track');
-    const name = nextTrackName(this.tracks.value);
+    const name = nextTrackName(this.tracks.value, face ? 'Face' : 'Track');
     const hue = nextTrackHue(this.tracks.value);
     const applied = this.commit('Track', m => {
       if ((m.tracks?.length ?? 0) >= MAX_TRACKS) return null;
       const track = trackFromRun(found, id, name, hue);
       let next: EditManifest = { ...m, tracks: [...(m.tracks ?? []), track] };
       const layer = overlayId ? findOverlay(next, overlayId) : null;
-      const patch = layer ? followPatch(layer, track, this.sceneOf(next), outputMs) : null;
+      // What is put on a face is there to cover it or to wear it: it grows and tilts with the face unless told not to.
+      const patch = layer ? followPatch(layer, track, this.sceneOf(next), outputMs, face ? { scaleWith: true, turnWith: true } : {}) : null;
       if (layer && patch) next = patchOverlay(next, layer.id, patch) ?? next;
+      if (layer && patch && face) next = this.heldToFace(next, layer.id, track, outputMs);
       return next;
     });
     if (!applied) return;
@@ -3403,6 +4285,49 @@ export class EditorStore {
     const stretch = track ? trackStretches(track, this.manifest.value)[0] : undefined;
     const shown = layer ? overlayWireWindow(layer, this.totalMs.value) : stretch ? { startMs: stretch.startMs, endMs: stretch.endMs } : null;
     if (shown) this.playOnce(shown.startMs, Math.min(shown.endMs, this.totalMs.value, shown.startMs + REVEAL_MS), outputMs);
+  }
+
+  /**
+   * Whether a face's run found a path worth a track: more than a glimpse of the face
+   * ([TrackRunResult.glimpse]), over long enough on the post for a layer to be held to it. Anything less is
+   * not put on the post at all - a track of one instant reads as a picture's, which is on for its whole
+   * clip, and a sticker pinned to it would sit where the face was for as long as the sticker lasts.
+   */
+  private faceFollowed(found: TrackRunResult): boolean {
+    if (found.glimpse) return false;
+    const n = found.atMs.length;
+    const span = n > 1 ? found.atMs[n - 1]! - found.atMs[0]! : 0;
+    const speed = findClip(this.manifest.value, found.clipId)?.speed || 1;
+    return span > 0 && span / speed >= MIN_LAYER_MS;
+  }
+
+  /**
+   * Layer `id` of `m` held to the stretch of the post face track `track` was followed over, round output
+   * instant `outputMs`: never made longer, only cut where the face is not there. A face's path is the part
+   * the face was on screen for, and past either end of it the layer would sit where the face last was -
+   * over the next shot, or over the empty frame the face walked out of.
+   */
+  private heldToFace(m: EditManifest, id: string, track: EditTrack, outputMs: number): EditManifest {
+    const layer = findOverlay(m, id);
+    const stretches = trackStretches(track, m);
+    const stretch = stretches.find(s => outputMs >= s.startMs - 1 && outputMs <= s.endMs + 1) ?? stretches[0];
+    if (!layer || !stretch) return m;
+    const total = totalDurationMs(m);
+    const window = overlayWireWindow(layer, total);
+    // The last frame the face was seen on is on screen for a frame's length past its own instant.
+    const n = track.atMs.length;
+    const frameMs = n > 1 ? (track.atMs[n - 1]! - track.atMs[0]!) / (n - 1) : 0;
+    const speed = findClip(m, track.clipId)?.speed || 1;
+    // Rounded, not held outward: the samples' own times are whole milliseconds of frames that are not. And an
+    // end the face reaches to within a frame or so is left where the customer put it: a run stops on the
+    // last frame inside the layer's own time, which is rarely the instant the layer ends.
+    const slack = (1.5 * frameMs) / speed;
+    let startMs = Math.max(window.startMs, Math.round(stretch.startMs));
+    let endMs = Math.min(window.endMs, Math.round(stretch.endMs + frameMs / speed));
+    if (startMs - window.startMs <= slack) startMs = window.startMs;
+    if (window.endMs - endMs <= slack) endMs = window.endMs;
+    if (endMs - startMs < MIN_LAYER_MS || (startMs === window.startMs && endMs === window.endMs)) return m;
+    return setOverlayWindow(m, id, startMs, endMs, total);
   }
 
   /**
@@ -3439,6 +4364,18 @@ export class EditorStore {
     this.trackAimMoved.value = false;
     this.haptic('success');
     if (reveal && this.panel.value === 'track') this.playOnce(Math.max(0, outputMs - FIX_REVEAL_BEFORE_MS), Math.min(this.totalMs.value, outputMs + FIX_REVEAL_AFTER_MS), outputMs);
+  }
+
+  /**
+   * The run under way called off, and nothing it found kept: Undo or Redo is about to make the post another
+   * one. A run started on a step that is being taken back - the sticker let go on a face - would otherwise
+   * finish behind it and pin the sticker to the face all the same.
+   */
+  private dropTrackRun(): void {
+    const session = this.trackSession;
+    if (!session) return;
+    session.abort.abort();
+    this.endTrackRun();
   }
 
   /** The run under way stopped, and what it has found so far put on the post there and then. */
@@ -3552,6 +4489,8 @@ export class EditorStore {
   unpinLayer(): void {
     const overlay = this.trackLayer.value;
     if (!overlay) return;
+    // Taken off by hand: a face is not pressed on this layer again each time it is moved.
+    this.facesDeclined.add(overlay.id);
     if (overlay.follow) {
       this.commit('Remove tracking', m => {
         const layer = findOverlay(m, overlay.id);
@@ -3677,33 +4616,160 @@ export class EditorStore {
   }
 
   /**
-   * The video under the middle of `aim` at `outputMs`: the front-most picture there, as the preview
-   * composites them, with the segment's place on its lane. Null over a letterbox bar or the black past a
+   * The video under the middle of `aim` at `outputMs`: the picture that is MOST of what shows there, as the
+   * preview composites them, with the segment's place on its lane. Each video there shows as much as it is
+   * drawn at, times what the ones over it let through: a layer at 40% over the post's own clip is 40% of
+   * the picture and the clip under it 60%, so the clip is the picture there, and a face in it the face on
+   * the frame. Of two that show alike, the one in front. Null over a letterbox bar or the black past a
    * layer's rectangle, where there is nothing to follow.
+   *
+   * `away` names clips to leave out, as if they drew nothing there: how [unsettled] asks what the answer
+   * would be were something that has not said its shape not to reach the point after all.
    */
-  private footageUnder(aim: TrackAim, outputMs: number): { clip: EditClip; laneStart: number; slot: TimelineSlot } | null {
+  private footageUnder(aim: TrackAim, outputMs: number, away?: ReadonlySet<string>): { clip: EditClip; laneStart: number; slot: TimelineSlot } | null {
     const m = this.manifest.value;
-    const scene = this.trackScene.value;
-    const output = m.output;
-    const layers = [...this.previewLayers.value].reverse();
+    // Only what can be seen: a layer that draws nothing is not what a box on the frame is put on.
+    const layers = [...this.seenLayers.value].reverse();
+    let most: { clip: EditClip; laneStart: number; slot: TimelineSlot } | null = null;
+    let share = 0;
+    // How much of what is under the layers looked at so far shows through them.
+    let through = 1;
     for (const layer of layers) {
       const clip = findClip(m, layer.clipId);
-      if (!clip) continue;
-      const aspect = this.sourceShapes.value.get(clip.clipKey) ?? 0;
-      let hit: boolean;
-      if (aspect > 0) {
-        hit = !!trackedFootage({ clipId: clip.id, clipKey: clip.clipKey, aspect }, scene, outputMs)?.map.toSource(aim.cx * output.width, aim.cy * output.height);
-      } else {
-        // Its shape not known yet: its rectangle stands in for its picture.
-        const rect = clip.rect ?? { x: 0, y: 0, w: 1, h: 1 };
-        hit = aim.cx >= rect.x && aim.cx <= rect.x + rect.w && aim.cy >= rect.y && aim.cy <= rect.y + rect.h;
+      if (!clip || away?.has(clip.id) || !this.drawnOver(clip, aim, outputMs)) continue;
+      const place = this.placeOf(layer);
+      if (!place) continue;
+      const opacity = Math.min(1, Math.max(0, layer.opacity));
+      if (through * opacity > share) {
+        share = through * opacity;
+        most = place;
       }
-      if (!hit) continue;
-      const lane = layer.trackId === null ? { clips: m.clips, startMs: 0 } : m.videoTracks.find(t => t.id === layer.trackId);
-      const slot = lane ? timelineSlots({ clips: lane.clips }).find(s => s.clip.id === clip.id) : undefined;
-      if (lane && slot) return { clip, laneStart: lane.startMs, slot };
+      through *= 1 - opacity;
+      // Nothing under a picture drawn in full shows at all.
+      if (!(through > 0)) break;
     }
-    return null;
+    return most;
+  }
+
+  /**
+   * Whether `clip` draws anything at the middle of `aim` at `outputMs`, as far as is known: its own picture
+   * where its shape is known, and its rectangle until then.
+   *
+   * The rectangle stands in for the picture WHERE it is drawn at that instant - turned, moved by a layout,
+   * under the camera - and not where the manifest wrote it. A picture the rectangle's own shape, once
+   * cropped as the clip is, fills the rectangle whichever way it is fitted, so it is placed as the clip's
+   * own picture would be and covers no less than the clip's does. That is what lets whoever picked a video
+   * this way trust the pick once the video has been measured, or know it for wrong ([pickedStill]): no
+   * video that covers a point is missed.
+   */
+  private drawnOver(clip: EditClip, aim: TrackAim, outputMs: number): boolean {
+    const scene = this.trackScene.value;
+    const output = this.manifest.value.output;
+    let aspect = this.sourceShapes.value.get(clip.clipKey) ?? 0;
+    if (!(aspect > 0)) {
+      const rect = layoutRectAt(scene.layout, clip, outputMs) ?? WHOLE_FRAME;
+      const crop = clip.crop ?? WHOLE_FRAME;
+      aspect = ((rect.w * output.width) / (rect.h * output.height)) * (crop.h / crop.w);
+    }
+    return this.drawnAs(clip, aim, outputMs, aspect);
+  }
+
+  /** Whether `clip` would draw anything at the middle of `aim` at `outputMs` were its picture `aspect` wide for its height. */
+  private drawnAs(clip: EditClip, aim: TrackAim, outputMs: number, aspect: number): boolean {
+    const output = this.manifest.value.output;
+    return !!trackedFootage({ clipId: clip.id, clipKey: clip.clipKey, aspect }, this.trackScene.value, outputMs)?.map.toSource(aim.cx * output.width, aim.cy * output.height);
+  }
+
+  /**
+   * Whether what [footageUnder] answers at the middle of `aim` could still be turned over: something drawn
+   * there has not said what shape it is, would not be measured either ([measureOver]), and the picture at
+   * the point is one video with it there and another, or none, with it away.
+   *
+   * Its rectangle stands in for a picture nothing has said the shape of ([drawnOver]), which covers no less
+   * than the picture will. So what is not known of it is one thing: whether it reaches the point. It does
+   * whatever its shape where it is fitted to fill its rectangle, and near the middle of one it is fitted
+   * inside - asked of the narrowest and the widest a picture is ([SHAPE_EXTREMES]), since one that draws
+   * there at both draws there at every shape between. Any other may or may not, and the answer is settled
+   * only if it is the same either way, for every one of them.
+   *
+   * Asked by whoever is about to KEEP something on the answer: a run before it starts and before it lands,
+   * a look for the face at one point before it hands the face back, and the faces lit on the frame as they
+   * are read. (A box fitted round a tap keeps nothing: the run it is followed by asks.) Asking again after
+   * every wait ([pickedStill]) covers a shape said while something is waited for;
+   * this covers one said after there is nothing left to wait for. A track saved on the video on top stayed
+   * there when the layer under it said, later, that it never reached the box - and nothing can ask a track
+   * that has landed again. So nothing lands, and no face is offered, on an answer that can still change.
+   */
+  private unsettled(aim: TrackAim, outputMs: number): boolean {
+    const shapes = this.sourceShapes.value;
+    const m = this.manifest.value;
+    const open: string[] = [];
+    for (const layer of this.seenLayers.value) {
+      const clip = findClip(m, layer.clipId);
+      if (!clip || (shapes.get(clip.clipKey) ?? 0) > 0 || !this.drawnOver(clip, aim, outputMs)) continue;
+      if (!SHAPE_EXTREMES.every(aspect => this.drawnAs(clip, aim, outputMs, aspect))) open.push(clip.id);
+    }
+    if (open.length === 0) return false;
+    // Every way they could turn out is asked, which doubles with each: past a few it is not taken for settled.
+    if (open.length > MAX_UNSETTLED) return true;
+    const answer = this.footageUnder(aim, outputMs)?.clip.id;
+    for (let bits = 1; bits < 1 << open.length; bits++) {
+      const away = new Set(open.filter((_, i) => (bits & (1 << i)) !== 0));
+      if (this.footageUnder(aim, outputMs, away)?.clip.id !== answer) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Has `clip` measured, where nothing has said what shape it is yet: a video by its file, as a run measures
+   * one ([probeTrackFootage]), a picture by the page's own image decoder ([probePicture]). One that will not
+   * be measured is left as it was, its rectangle standing in for it.
+   */
+  private async measure(clip: EditClip): Promise<void> {
+    if ((this.sourceShapes.value.get(clip.clipKey) ?? 0) > 0) return;
+    const uri = this.trackUri(clip.clipKey);
+    if (!uri) return;
+    const size = await (clip.image ? this.probePicture(uri) : this.probeTrackFootage(uri)).catch(() => null);
+    if (size && size.width > 0 && size.height > 0) this.learnSourceShape(clip.clipKey, size.width / size.height);
+  }
+
+  /**
+   * Has everything drawn over the middle of `aim` at `at` measured that has not said what shape it is.
+   *
+   * Which video is the picture at a point ([footageUnder]) is only as good as what is known of the shapes
+   * of all that is drawn over it. One that is taken to fill its rectangle, and says later that it does not
+   * reach the point, turns the answer over: with a video at 45% over a second layer at 40% over the clip,
+   * the video is most of what shows while the second layer is taken to cover the point, and the clip is
+   * once it turns out not to. A look or a run that had asked before that went on in the video on top, and
+   * saved its track there. So whoever is about to act on the answer has them all measured first and asks
+   * once they are, and asks again after anything it has waited for ([pickedStill]).
+   */
+  private async measureOver(aim: TrackAim, at: number): Promise<void> {
+    const m = this.manifest.value;
+    for (const layer of this.seenLayers.value) {
+      const clip = findClip(m, layer.clipId);
+      if (clip && !((this.sourceShapes.value.get(clip.clipKey) ?? 0) > 0) && this.drawnOver(clip, aim, at)) await this.measure(clip);
+    }
+  }
+
+  /**
+   * Video `clipId` where it is on the post at the playhead, as [footageUnder] says of the one under a box:
+   * null where it is not one of the videos to be seen there. For a face that was picked, which names the
+   * video it is in: what is under the middle of the face's box need not be that video, and a run on the
+   * face is on the face's own.
+   */
+  private footageOf(clipId: string): { clip: EditClip; laneStart: number; slot: TimelineSlot } | null {
+    const layer = this.seenLayers.value.find(seen => seen.clipId === clipId);
+    return layer ? this.placeOf(layer) : null;
+  }
+
+  /** The clip a layer of [previewLayers] shows, with the segment's place on its lane: null where the post no longer has it. */
+  private placeOf(layer: PreviewVideoLayer): { clip: EditClip; laneStart: number; slot: TimelineSlot } | null {
+    const m = this.manifest.value;
+    const clip = findClip(m, layer.clipId);
+    const lane = layer.trackId === null ? { clips: m.clips, startMs: 0 } : m.videoTracks.find(t => t.id === layer.trackId);
+    const slot = clip && lane ? timelineSlots({ clips: lane.clips }).find(s => s.clip.id === clip.id) : undefined;
+    return clip && lane && slot ? { clip, laneStart: lane.startMs, slot } : null;
   }
 
   /** A URL the page can decode a source from: the preview's own copy where there is one, as the preview plays it. */
@@ -3907,8 +4973,26 @@ export class EditorStore {
     const uri = this.trackUri(clip.clipKey);
     const trackId = again?.id ?? null;
     const overlayId = overlay?.id ?? null;
-    const land = (found: SurfaceRunResult, reveal: boolean): void =>
-      trackId ? this.landSurfaceAgain(trackId, at, found, reveal) : this.landSurface(overlayId, at, found, reveal);
+    // What the run stands on, as a box's run does ([startTracking]): this clip the picture at the middle of
+    // the corners, asked as it starts, once all that is drawn there has been measured, and before it lands.
+    const claim = { cx: middle.x, cy: middle.y, w: 0, h: 0 };
+    const picked = (): boolean => this.footageUnder(claim, at)?.clip.id === clip.id;
+    const holds = (): boolean => picked() && !this.unsettled(claim, at);
+    const still = (): boolean => this.playheadMs.value === at && this.manifest.value === m;
+    const elsewhere = (): void => {
+      const open = this.unsettled(claim, at);
+      if (!again && !open) return void this.startSurfaceTracking();
+      this.showToast(open ? 'Not tracked. Try again' : 'Put the corners on the tracked video');
+      this.haptic('warning');
+    };
+    const land = (found: SurfaceRunResult, reveal: boolean): void => {
+      if (still() && !holds()) {
+        if (reveal) elsewhere();
+        return;
+      }
+      if (trackId) this.landSurfaceAgain(trackId, at, found, reveal);
+      else this.landSurface(overlayId, at, found, reveal);
+    };
 
     // Under way from the tap, as a box's run is: Stop, or the sheet shutting, calls it off at any point.
     const abort = new AbortController();
@@ -3931,11 +5015,24 @@ export class EditorStore {
       this.haptic('warning');
     };
 
+    // As a box's run does ([startTracking]): taken for the video under the corners with whatever was known of
+    // the shapes of all that is drawn there, and started again on what is under them where, measured, they
+    // turn out to be on a bar beside its picture or under something that does not reach them after all.
+    await this.measureOver(claim, at);
+    if (this.trackSession !== session) return;
     let aspect = again?.aspect ?? this.sourceShapes.value.get(clip.clipKey) ?? 0;
     if (!(aspect > 0) && !clip.image && uri) {
       const probed = await this.probeTrackFootage(uri).catch(() => null);
       if (this.trackSession !== session) return;
       aspect = probed && probed.width > 0 && probed.height > 0 ? probed.width / probed.height : 0;
+    }
+    if (!clip.image) this.learnSourceShape(clip.clipKey, aspect);
+    const blind = !(aspect > 0) && !clip.image;
+    if (!(blind ? picked() : holds())) {
+      const here = still();
+      this.endSurfaceRun();
+      if (here) elsewhere();
+      return;
     }
     if (!(aspect > 0)) aspect = clip.image ? this.frameAspect.value : 0;
     if (!(aspect > 0) || (!clip.image && !uri)) {

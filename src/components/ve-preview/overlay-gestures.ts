@@ -33,7 +33,7 @@ import {
 } from '../../state/clip-framing';
 import { quadMiddle } from '../../editor/homography';
 import { isSurfaceTrack, surfaceQuadAt } from '../../editor/surface';
-import type { CoalesceKey, EditorStore } from '../../state/editor-store';
+import type { CoalesceKey, EditorStore, TrackFaceBox } from '../../state/editor-store';
 import type { OverlayBitmap, TrackAim } from '../../state/editor.types';
 import { ZOOM_CORNER_CURSORS, moveZoomArea, pinchZoomArea, resizeZoomArea, zoomCornerAt, type ZoomAreaView, type ZoomCorner } from './zoom-area';
 
@@ -233,10 +233,16 @@ const DROP_PAD = 0.08;
  * playhead, in fractions of the frame - the four corners of its box, the box they fit in, and its middle.
  */
 export interface DropTarget {
+  /** The track's id - or, for a face nothing follows yet, the face's own ([TrackFaceBox.id]). */
   trackId: string;
   name: string;
   /** [EditTrack.hue], which it is drawn in. */
   hue: number;
+  /**
+   * A face nothing follows yet: letting go on it follows it, and pins the layer to the track that makes,
+   * where letting go on a track only pins. Absent for a track.
+   */
+  face?: true;
   corners: { x: number; y: number }[];
   left: number;
   top: number;
@@ -308,6 +314,37 @@ export function dropTargetAt(targets: readonly DropTarget[], x: number, y: numbe
     }
   }
   return best;
+}
+
+/**
+ * The faces a layer being dragged can be dropped on to follow them ([EditorStore.trackFaces]), as things to
+ * drop on: each a box with "Face" over it, in `hue` - the colour the track it makes will be drawn in.
+ */
+export function faceTargets(faces: readonly TrackFaceBox[], hue: number): DropTarget[] {
+  return faces.map(face => {
+    const left = face.cx - face.w / 2;
+    const right = face.cx + face.w / 2;
+    const top = face.cy - face.h / 2;
+    const bottom = face.cy + face.h / 2;
+    return {
+      trackId: face.id,
+      name: 'Face',
+      hue,
+      face: true as const,
+      corners: [
+        { x: left, y: top },
+        { x: right, y: top },
+        { x: right, y: bottom },
+        { x: left, y: bottom },
+      ],
+      left,
+      top,
+      right,
+      bottom,
+      cx: face.cx,
+      cy: face.cy,
+    };
+  });
 }
 
 /** What the preview draws while a layer is being moved or turned. */
@@ -657,6 +694,8 @@ type Gesture =
       grip: ClipGrip | null;
       /** What the layer can be dropped on to pin it to a track, worked out once as it was picked up; none for a clip. */
       targets: readonly DropTarget[];
+      /** Whether the faces on the picture are offered to it as well ([EditorStore.offersFaces]): they land as they are found. */
+      faces: boolean;
     }
   /** Scale and rotation, from two fingers or from the corner handle's one. */
   | {
@@ -869,6 +908,9 @@ export class OverlayGestures {
         // A layer lights up the things it can be dropped on to pin it, worked out once; see [dropTargetsFor].
         const targets = gesture.grip ? NO_TARGETS : this.dropTargetsFor(gesture.id);
         this.set(this.ui.trackTargets, targets);
+        // And the faces on the picture, which take a moment to find: the store has them once it has.
+        const faces = !gesture.grip && !this.trackTool() && this.store.offersFaces(gesture.id);
+        if (faces) this.store.lookForFaces();
         const drag: Gesture = {
           kind: 'drag',
           pointerId: gesture.pointerId,
@@ -879,6 +921,7 @@ export class OverlayGestures {
           cy0: gesture.cy0,
           grip: gesture.grip,
           targets,
+          faces,
         };
         this.gesture = drag;
         this.moveDrag(drag, point);
@@ -1143,17 +1186,22 @@ export class OverlayGestures {
 
     // The FINGER says which thing the layer is let go on, not the layer's middle: a big sticker held by its
     // edge covers things its middle is nowhere near, and what the customer points at is under the finger.
-    const hot =
-      overBin || gesture.targets.length === 0
-        ? null
-        : (dropTargetAt(gesture.targets, (point.x - rect.left) / rect.width, (point.y - rect.top) / rect.height, rect.width / rect.height)?.trackId ?? null);
+    const cx = gesture.cx0 + (point.x - gesture.x0) / rect.width;
+    const cy = gesture.cy0 + (point.y - gesture.y0) / rect.height;
+    // A FACE is the other way about: what goes on a face is put there by its own middle, wherever on it the
+    // finger happens to hold it, so the layer's middle says which face. A track's thing under the finger wins.
+    const hot = overBin
+      ? null
+      : ((gesture.targets.length === 0
+          ? null
+          : dropTargetAt(gesture.targets, (point.x - rect.left) / rect.width, (point.y - rect.top) / rect.height, rect.width / rect.height)?.trackId) ??
+        (gesture.faces ? this.store.trackFaceAt(cx, cy)?.id : null) ??
+        null);
     if (hot && hot !== this.ui.trackHot.value) this.store.haptic('selection');
     this.set(this.ui.trackHot, hot);
 
     // Over a thing to pin to, the layer goes exactly where the finger takes it: snapped to the middle line
     // out of sight of its guide, it would be pinned somewhere other than where it was let go.
-    const cx = gesture.cx0 + (point.x - gesture.x0) / rect.width;
-    const cy = gesture.cy0 + (point.y - gesture.y0) / rect.height;
     const x = hot ? { value: cx, snapped: false } : snapToCentre(cx, rect.width);
     const y = hot ? { value: cy, snapped: false } : snapToCentre(cy, rect.height);
     // Over the bin, or over a thing to pin to, the guides would only be noise.
@@ -1288,18 +1336,26 @@ export class OverlayGestures {
     const intoBin = this.ui.trashHot.value && !cancelled;
     // Read before the feedback is cleared, which forgets it: the track whose thing the finger let go over.
     const pinTo = intoBin || cancelled ? null : this.ui.trackHot.value;
+    const onFace = pinTo !== null && gesture.faces && this.store.trackFaces.value.some(face => face.id === pinTo);
     this.clearDrag();
     this.gesture = { kind: 'spent' };
     if (intoBin) {
       // The move is thrown away with the layer, so the undo step is "Delete", not "Move".
       this.store.cancelGesture();
       this.store.deleteOverlay(gesture.id);
+    } else if (pinTo && onFace) {
+      // Let go on a face: followed from here, the layer pinned to it once the run lands.
+      this.store.dropOnFace(gesture.id, pinTo);
     } else if (pinTo) {
       // Pinned where it was let go. The store ends the gesture, so the move and the pin are one undo step.
       this.store.dropOnTrack(gesture.id, pinTo);
     } else {
       this.store.endGesture('Move');
+      // No face lit under it - too small to have been, or still being looked for: looked at once more, at the layer.
+      if (gesture.faces && !cancelled) void this.store.followFaceUnder(gesture.id);
     }
+    // The faces were this drag's. A run started on one has them no longer; nor has a look still reading.
+    if (gesture.faces && this.store.panel.value !== 'track') this.store.forgetFaces();
   }
 
   /* ========================================================================================= */
@@ -1568,12 +1624,18 @@ export class OverlayGestures {
   }
 
   /**
-   * A tap at (`x`, `y`) on the screen while a box is being aimed: on a person the people finder has lit up,
-   * the box goes round them; anywhere else it is fitted round whatever is there ([EditorStore.fitTrackAimAt]),
-   * which also says when it has locked on.
+   * A tap at (`x`, `y`) on the screen while a box is being aimed: on a face that is lit up the box goes round
+   * the face, on a person the people finder has lit up round them - the face first, since it is on the
+   * person - and anywhere else it is fitted round whatever is there ([EditorStore.fitTrackAimAt]), which also
+   * says when it has locked on.
    */
   private tapAim(x: number, y: number, rect: DOMRect): void {
     const point = { x: (x - rect.left) / rect.width, y: (y - rect.top) / rect.height };
+    const face = this.store.trackFaceAt(point.x, point.y, true);
+    if (face) {
+      this.store.aimTrackAtFace(face, point);
+      return;
+    }
     const person = this.store.trackPersonAt(point);
     if (person) this.store.aimTrackAtPerson(person, point);
     else void this.store.fitTrackAimAt(point);
@@ -1877,9 +1939,10 @@ export class OverlayGestures {
 
   /**
    * What layer `id`, picked up off the frame, can be dropped on to pin it to a track: every track whose thing
-   * is on screen at the playhead but the one it follows already. Worked out once, as the drag starts, because
-   * nothing it depends on moves until the layer is let go - the press paused the post, and the drag moves the
-   * layer alone. None for an effect, which follows nothing, and none while the Track sheet has the frame.
+   * is on screen at the playhead and there to be seen ([EditorStore.trackThingSeen]) but the one it follows
+   * already. Worked out once, as the drag starts, because nothing it depends on moves until the layer is let
+   * go - the press paused the post, and the drag moves the layer alone. None for an effect, which follows
+   * nothing, and none while the Track sheet has the frame.
    */
   private dropTargetsFor(id: string): readonly DropTarget[] {
     const store = this.store;
@@ -1887,7 +1950,8 @@ export class OverlayGestures {
     if (tracks.length === 0 || this.trackTool()) return NO_TARGETS;
     const overlay = store.manifest.value.overlays.find(o => o.id === id);
     if (!overlay || overlay.kind === 'effect') return NO_TARGETS;
-    const targets = dropTargets(tracks, store.trackScene.value, store.playheadMs.value, overlay.follow?.trackId ?? null);
+    const seen = tracks.filter(track => store.trackThingSeen(track));
+    const targets = dropTargets(seen, store.trackScene.value, store.playheadMs.value, overlay.follow?.trackId ?? null);
     return targets.length > 0 ? targets : NO_TARGETS;
   }
 

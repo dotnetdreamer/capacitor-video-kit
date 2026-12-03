@@ -64,6 +64,13 @@ export type { WebLabelingFiles } from './video-composer/web/labels';
 // Where a browser's subject segmenter finds its model; it runs on the recogniser's runtime above.
 export { configureWebSubjects } from './video-composer/web/subjects';
 export type { WebSubjectsFiles } from './video-composer/web/subjects';
+// The page's face finder: what follows a face a sticker is put on. Where it finds its files, and the call
+// an app makes as it launches so a phone, which carries none of them, has fetched them by the time they are wanted.
+// `capacitor-video-kit/ui` exports the same two, and both reach the one finder a page has.
+export { configureWebFaces, prepareFaceFinder } from './video-composer/web/faces';
+export type { WebFacesFiles } from './video-composer/web/faces';
+export { PUBLIC_FACE_FILES, faceFilesIn } from './video-composer/web/face-files';
+export type { FaceFilesSource } from './video-composer/web/face-files';
 
 // The URL the WebView loads a device file by, which the editor's `/ui` defaults use as its
 // `platform.fileUrl` and a Capacitor host wants for everything else it shows: a done screen's

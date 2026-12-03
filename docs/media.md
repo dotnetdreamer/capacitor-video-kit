@@ -486,6 +486,113 @@ open or has no picture, `cancelled` for a search `stopFindingSubjects` stopped, 
 there is no segmenter, and `unknown` when the engine itself fails. Footage where nothing stands out
 resolves with no subjects.
 
+## Finding faces in the page
+
+The editor's Track tool follows a FACE with a face finder: it is what makes a sticker let go on
+somebody's face stay on it (see [Layers that follow something in the footage](editor.md#layers-that-follow-something-in-the-footage)).
+The finder is MediaPipe's short-range face detector (BlazeFace), run in the page through the same
+runtime and WebAssembly as [image labeling](#reading-what-footage-shows), on the CPU. A host that
+serves those serves one more file:
+
+| File | From | Size |
+|---|---|---|
+| `labeling/blaze_face_short_range.tflite` | `node_modules/capacitor-video-kit/web-assets/labeling/` | 230 KB |
+
+`configureWebFaces({ modelUrl })` points it somewhere else; the runtime and WebAssembly are where
+`configureWebLabeling` says. In a browser nothing is fetched until the stickers' sheet is first opened or
+a face first looked for, and where the files are not served, or MediaPipe will not start, the finder is
+null and nothing else changes: a face is followed by its box, as anything is.
+
+**It runs in the page on a phone too**, because tracking does: a run decodes its frames in the WebView
+and follows them there, on every platform, and the finder has to be where the frames are. There is no
+native finder behind it. A phone app carries none of MediaPipe, and should not start: it is 12.5 MB for
+a tool some people never open. So A PHONE FETCHES THE FILES ONCE, IN THE BACKGROUND, AND KEEPS THEM. The
+app says so in one line as it launches:
+
+```ts
+import { prepareFaceFinder } from 'capacitor-video-kit';
+
+void prepareFaceFinder(); // in main.ts, beside the fonts
+```
+
+`prepareFaceFinder` and `configureWebFaces` come from the root and from `capacitor-video-kit/ui` alike,
+and either reaches the finder the editor uses. The package carries the finder's module in each of its
+entries - the root, `/ui`, the standalone elements the framework wrappers render - and a page can hold
+all three, so what they know is kept in one place on the page, which every copy reads: one finder,
+told where its files are through any of them. `configureWebLabeling` is the root's alone and is NOT
+shared that way: a host that moves MediaPipe's runtime with it hands the editor the root's media host
+(`composerMediaHost()`), which is the copy that reads it.
+
+`prepareFaceFinder()` resolving true says the files are on the device or served beside the page. It does
+not say this WebView will run them, which is only known when the finder is first loaded.
+
+It fetches the four files the WebView runs the finder on - MediaPipe's JavaScript, the WebAssembly build
+this WebView runs (with SIMD, or without for one older than Chrome 91 or iOS 16.4) and the script that
+loads it, and the model - 12.5 MB of files, and 3.0 to 3.8 MB on the wire: jsDelivr sends them as
+Brotli to a WebView that takes it (3.07 MB with SIMD, measured) and as gzip to one that does not
+(3.80 MB) - and keeps them in the WebView's own storage (`kept-files.ts`). Every launch after that is a look in that storage and no request at all, and the finder
+loads from the device with or without a network. A fetch that failed is tried again by the next call, and
+by itself the moment the phone is back on a network. An app that never makes the call still gets them:
+the first time a face is looked for the editor fetches them itself, and has them the next time.
+
+THE FETCH NEVER RUNS ON THE PAGE'S THREAD. The fetch, the check and the write are done on a worker's
+thread, because on the page's own the twelve megabytes are copied three times and each copy is frames not
+drawn. Where no worker can be made - a content policy that refuses a `blob:` script - nothing is fetched
+at all, `prepareFaceFinder()` resolves false and a face is followed by its box: the page's thread is
+never the fallback. A worker that stops is tried again a minute later.
+
+What that is worth has only been measured in desktop Chrome with its CPU slowed four times, three runs
+of each, and NOT on a phone. Fetching the files on the worker dropped no frame: the longest gap between
+two frames was 8 ms, the same as a page doing nothing. (On the page's own thread the same fetch left a
+gap of 322 ms when it was first written that way, which is why it is not.)
+
+USING the finder does hold the page, and nothing here moves that off it:
+
+- Starting it - MediaPipe setting its WebAssembly up - is one stall of about half a second in the editor
+  (487 to 500 ms; 125 to 146 ms on an empty page). It is done once, a moment after the stickers' sheet
+  has opened, rather than as a sticker lands or is dragged.
+- A look is 13 ms. Searching a frame for faces as a sticker is picked up is two dozen of them, one with
+  each frame drawn, and left gaps of up to 70 ms in the editor.
+- A run reads a frame in about 23 ms, and it and its landing left gaps of up to 145 ms.
+
+Where they are fetched FROM is `configureWebFaces({ fetchFrom })`:
+
+- Said nothing, the two places MediaPipe's own documentation loads them from (`PUBLIC_FACE_FILES`): the
+  npm package's files on jsDelivr, asked for by the exact version the kit was built against, and the
+  model from Google's storage. Both answer a page on any origin.
+- A host's own folder, by its URL - `fetchFrom: 'https://example.com/labeling'` - laid out as the
+  `labeling/` folder above is (`vision_bundle.mjs`, `wasm/`, `blaze_face_short_range.tflite`). It has to
+  answer a page on another origin, which an app's WebView is: `Access-Control-Allow-Origin` on every file.
+- `fetchFrom: null`, nothing: the finder then exists only where its files are served beside the page.
+
+WHATEVER SERVES THEM, ONLY THE KIT'S OWN FILES ARE KEPT. Each is pinned in `face-files.ts` by its SHA-256,
+and a file that does not hash to its pin is thrown away rather than written, let alone run - a CDN that
+is wrong, a network that cut a file short and a host that deployed another version are all the same
+refusal. `build/face-files.unit.test.ts` holds the pins to the `@mediapipe/tasks-vision` that is
+installed, so the dependency cannot be bumped without them.
+
+A page that is served the files beside it - a website - is asked once for the headers of all it needs
+(the runtime, the WebAssembly build this WebView takes and its loader, and the model), finds them there,
+and fetches and keeps nothing. So is a phone app that does carry them. A page served only SOME of them -
+an app that carries the kit's `labeling/` folder, which has the models and not MediaPipe - is not served
+the finder, and fetches it; a host that answers a path it does not know with its own page is not taken
+for serving the file; and served files that turn out not to load are fetched instead, by a phone and by
+a page whose host called `prepareFaceFinder()` - whether they fail after the page has answered that it
+serves them or while it is still being asked, in which case that same call fetches them before it resolves.
+
+This has been run in Chrome and in desktop WebKit standing in for a phone - nothing served, a slowed CPU
+and network, then no network at all - and NOT in an Android or iOS WebView: check it on a device before
+shipping it.
+
+A host with a finder of its own hands it over as `EditorMediaHost.faceFinder`, which resolves a
+`FaceFinder` (`capacitor-video-kit/editor`): one synchronous call, a grey frame and a square of it in,
+the faces in that square out.
+
+**What leaves the page.** No picture and no frame. A phone that fetches the files asks jsDelivr and
+Google for them, as any download does, and says nothing of the person or the footage in the asking; a
+host that would rather neither heard from its app serves the folder itself. MediaPipe reports its use
+to Google here as it does for labeling (above), from the first look.
+
 ## Keeping picked media
 
 What a native picker hands over is good for the launch that picked it. A host that keeps picks past

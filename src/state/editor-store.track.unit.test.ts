@@ -479,6 +479,23 @@ describe('EditorStore tracking', () => {
     expect(store.manifest.value).toBe(before);
   });
 
+  it('mends a track on a clip nothing has said the shape of since the post was opened, by the shape the track was made with', async () => {
+    // A square clip fitted whole inside the frame, with a bar above and below it. Nothing has said its shape
+    // this time round and its file will not be measured: the track is what knows it, and by it the box is on
+    // the clip's picture, where by the frame's own shape standing in for it nobody could say.
+    load([{ ...clip('a', 4000), fit: 'contain' }], [caption({ follow: onThing(500) })], false, [thing({ aspect: 1 })]);
+    store.probeTrackFootage = async () => {
+      throw new Error('not measured');
+    };
+    store.openTrackSheet('k');
+    store.seek(2000);
+    store.setTrackAim({ cx: 0.3, cy: 0.62, w: 0.3, h: 0.1 });
+    expect(store.trackAimMoved.value).toBe(true);
+    await store.startTracking();
+    expect(store.toast.value?.text).not.toBe('Not tracked. Try again');
+    expect(store.trackAimMoved.value).toBe(false);
+  });
+
   it('mends a track both ways from the frame a fix starts on, to where the old path was right again', async () => {
     // The old path had the thing a hair low throughout, and from 1.5 s to 2.5 s 0.12 to the right of it.
     const slipped = thing({ x: FRAMES.map(t => (t >= 1500 && t <= 2500 ? 0.62 : 0.5)), y: FRAMES.map(() => 0.51) });

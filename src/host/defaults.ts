@@ -10,6 +10,7 @@ import {
 } from '../editor';
 
 import type { FindSubjectsResult, PickAudioFileResult } from '../video-composer/definitions';
+import { loadFaceFinder } from '../video-composer/web/faces';
 import { findSubjectsInBrowser, stopFindingSubjectsInBrowser, SubjectsUnavailableError } from '../video-composer/web/subjects';
 import { resolve } from '../web-runtime/files';
 import { downloadBlob } from '../web-runtime/gallery';
@@ -325,6 +326,10 @@ export function browserMediaHost(): EditorMediaHost {
 
     async stopFindingSubjects(keep: readonly EditorSource[]): Promise<void> {
       stopFindingSubjectsInBrowser(keep.map(pageUrl));
+    },
+
+    faceFinder() {
+      return loadFaceFinder();
     },
 
     sounds: browserSoundLibrary(),

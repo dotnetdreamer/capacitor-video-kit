@@ -496,6 +496,16 @@ export interface TrackRunResult extends RunSamples {
   clipKey: string;
   aspect: number;
   box: { w: number; h: number };
+  /**
+   * The run followed a FACE (`face-follow.ts`): its path is only the part the face was there for, its size
+   * is the face's and its turn the tilt of its eyes, both worth following. Absent is a box followed as a box.
+   */
+  kind?: 'face';
+  /**
+   * A face's run that only glimpsed it: the finder saw the face for an instant, and the rest of the path is
+   * what the box tracker carried either side of that. Not a face that was followed, and not a path to keep.
+   */
+  glimpse?: true;
 }
 
 /** A new track from a run's path: named, coloured, and smoothed as `smooth` says (the default when absent). */

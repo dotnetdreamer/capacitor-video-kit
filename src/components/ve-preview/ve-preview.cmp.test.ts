@@ -2337,6 +2337,18 @@ describe('ve-preview: dropping a layer on a track', () => {
     await until('the things to go out with the drag', () => ink(preview, runner.cx, runner.cy) === 0 && ink(preview, dog.cx, dog.cy) === 0);
   });
 
+  it('draws a thing on offer at half strength with no glow, which WebKit would draw whole', async () => {
+    const { store, preview, stage, frame } = await setUp();
+    const runner = thing(store, 'trk-a');
+    await pickUp(stage, frame);
+    await until('the things to light up', () => ink(preview, runner.cx, runner.cy) > 0);
+    // The middle of the dot, where nothing else is drawn: half of 255 and no more. With the glow it had,
+    // Chromium read 152 here; Safari on iOS and desktop WebKit read 255, the same as under the finger.
+    expect(ink(preview, runner.cx, runner.cy)).toBeGreaterThan(118);
+    expect(ink(preview, runner.cx, runner.cy)).toBeLessThan(138);
+    touch(stage, frame, 'pointerup', 1, 0.5, 0.5);
+  });
+
   it('pins a layer let go on a thing to its track, where it was let go, as one undo step', async () => {
     const { store, stage, frame, id, drops } = await setUp();
     const runner = thing(store, 'trk-a');

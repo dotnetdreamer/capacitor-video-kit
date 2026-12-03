@@ -14,7 +14,7 @@ import {
   type TrackStretch,
 } from '../../editor';
 import { squareToQuad } from '../../editor/homography';
-import type { EditorStore, TrackPersonBox } from '../../state/editor-store';
+import type { EditorStore } from '../../state/editor-store';
 import type { TrackAim } from '../../state/editor.types';
 import type { DropTarget } from './overlay-gestures';
 
@@ -75,7 +75,15 @@ const PULSE_MS = 260;
 const BREATHE_MS = 900;
 const BREATHE_FOR_MS = 4000;
 
-/** How strong a thing a dragged layer can be dropped on is drawn while the finger is not on it. */
+/**
+ * How strong a thing a dragged layer can be dropped on is drawn while the finger is not on it - and it is
+ * drawn with no glow ([BoxStyle.glow]). WebKit draws a shape that casts a canvas shadow at full strength
+ * whatever `globalAlpha` says: the middle of a box drawn at this strength with its glow read 255 of 255 in
+ * Safari on the iOS 18.5 simulator and in desktop WebKit, the same as one drawn whole, where Chromium read
+ * 152. So on an iPhone every thing on offer was as bright as the one under the finger. Without the glow it
+ * reads 128 in all three. Little is lost by it: the glow reads 33 of 255 beside the line drawn whole, so
+ * 17 at this strength, and it is two blurs a thing a frame that a cheap phone does not have to make.
+ */
 const FAINT = 0.5;
 
 /** As the finger reaches a thing to drop on, its brackets swell and settle over this long. */
@@ -90,8 +98,9 @@ const PILL_GROUND = 'rgba(0, 0, 0, 0.6)';
 const PILL_INK = '#0b0b0b';
 const PILL_INK_SOFT = 'rgba(11, 11, 11, 0.72)';
 
-/** Beside the name of the thing under the finger: what letting go does. */
+/** Beside the name of the thing under the finger: what letting go does - on a track, and on a face nothing follows yet. */
 const DROP_HINT = 'Drop to pin';
+const FACE_HINT = 'Drop to follow';
 
 /** The track colours the tokens name (`--ve-track-0` on), for a page that does not load them. */
 const FALLBACK_HUES = ['#a6ff2e', '#4dd8ff', '#ff6bd6', '#c77dff', '#6b8cff', '#5cffc8'];
@@ -282,6 +291,7 @@ export class TrackOverlay {
     }
     this.drawSpotlight(ctx, corners, view);
     if (store.trackPeople.value === 'ready') this.drawPeople(ctx, view, settled ? aim : null);
+    this.drawFaces(ctx, view, settled ? aim : null);
     if (fixing) this.drawPath(ctx, fixing, view, true);
     this.drawBox(ctx, corners, view, boxStyle(fixing ? hueOf(fixing, view) : view.colours.accent, 10 * r, { handles: settled, pulse }));
   }
@@ -405,6 +415,33 @@ export class TrackOverlay {
     ctx.restore();
   }
 
+  /**
+   * The faces found at the playhead that nothing follows yet, lifted out of the dimming and outlined as the
+   * people are, so they read as things to tap. One the box is already round is left to the box.
+   */
+  private drawFaces(ctx: CanvasRenderingContext2D, view: View, aim: TrackAim | null): void {
+    const faces = this.store.trackFaces.value;
+    if (faces.length === 0) return;
+    const r = view.ratio;
+    ctx.save();
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.fillStyle = PERSON_LIFT;
+    for (const face of faces) {
+      if (aim && boxedBy(face, aim)) continue;
+      roundedPath(ctx, aimCorners(face, view.w, view.h), 8 * r);
+      ctx.fill();
+    }
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.lineWidth = 1.5 * r;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+    for (const face of faces) {
+      if (aim && boxedBy(face, aim)) continue;
+      roundedPath(ctx, aimCorners(face, view.w, view.h), 8 * r);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
   /** While the sheet asks which track to follow: each track whose thing is on screen boxed in its colour, so a chip names something to see. */
   private drawChoices(ctx: CanvasRenderingContext2D, view: View): void {
     const store = this.store;
@@ -441,7 +478,7 @@ export class TrackOverlay {
     if (lit) this.drawTarget(ctx, view, lit, true, pulse);
   }
 
-  /** One thing a dragged layer can be dropped on: its box, faint unless the finger is on it, and its name. */
+  /** One thing a dragged layer can be dropped on: its box, faint unless the finger is on it, and its name - a face's only while the layer is on it. */
   private drawTarget(ctx: CanvasRenderingContext2D, view: View, target: DropTarget, hot: boolean, pulse: number): void {
     const colour = hueOf(target, view);
     ctx.save();
@@ -450,10 +487,11 @@ export class TrackOverlay {
       ctx,
       target.corners.map(c => ({ x: c.x * view.w, y: c.y * view.h })),
       view,
-      boxStyle(colour, 6 * view.ratio, { pulse }),
+      boxStyle(colour, 6 * view.ratio, { pulse, glow: hot }),
     );
     ctx.restore();
-    this.drawPill(ctx, view, target, colour, hot);
+    // A track has a name of its own to show. Faces are all "Face", and three of those over a family is three too many.
+    if (hot || !target.face) this.drawPill(ctx, view, target, colour, hot);
   }
 
   /**
@@ -469,10 +507,11 @@ export class TrackOverlay {
     const gap = 6 * r;
     const dot = 3 * r;
     ctx.save();
+    const hint = target.face ? FACE_HINT : DROP_HINT;
     ctx.font = strong;
     const nameWidth = ctx.measureText(target.name).width;
     ctx.font = plain;
-    const hintWidth = hot ? ctx.measureText(DROP_HINT).width : 0;
+    const hintWidth = hot ? ctx.measureText(hint).width : 0;
     // On offer: a dot of the track's colour, then the name. Under the finger: the name, then what letting go does.
     const lead = hot ? 0 : dot * 2 + gap;
     const width = pad * 2 + lead + nameWidth + (hot ? gap + hintWidth : 0);
@@ -504,7 +543,7 @@ export class TrackOverlay {
     if (hot) {
       ctx.font = plain;
       ctx.fillStyle = PILL_INK_SOFT;
-      ctx.fillText(DROP_HINT, at.x + pad + nameWidth + gap, middle);
+      ctx.fillText(hint, at.x + pad + nameWidth + gap, middle);
     }
     ctx.restore();
   }
@@ -532,8 +571,10 @@ export class TrackOverlay {
     // glow is worked out once rather than once a corner.
     ctx.lineWidth = 3.5 * r * (1 + 0.5 * style.pulse);
     ctx.strokeStyle = style.colour;
-    ctx.shadowColor = style.colour;
-    ctx.shadowBlur = 8 * r * (1 + style.pulse);
+    if (style.glow) {
+      ctx.shadowColor = style.colour;
+      ctx.shadowBlur = 8 * r * (1 + style.pulse);
+    }
     ctx.beginPath();
     for (let i = 0; i < 4; i++) {
       const at = corners[i]!;
@@ -943,10 +984,12 @@ interface BoxStyle {
   handles: boolean;
   /** 0..1: how much the brackets swell. */
   pulse: number;
+  /** Whether the brackets and the middle glow. Never for a box drawn faint: see [FAINT]. */
+  glow: boolean;
 }
 
 function boxStyle(colour: string, radius: number, more: Partial<Omit<BoxStyle, 'colour' | 'radius'>> = {}): BoxStyle {
-  return { colour, radius, dashed: more.dashed ?? false, handles: more.handles ?? false, pulse: more.pulse ?? 0 };
+  return { colour, radius, dashed: more.dashed ?? false, handles: more.handles ?? false, pulse: more.pulse ?? 0, glow: more.glow ?? true };
 }
 
 /** A track's path worked out over one stretch of the post, as the canvas draws it; see [TrackOverlay.pathOf]. */
@@ -1012,8 +1055,8 @@ export function easeOut(t: number): number {
   return 1 - u * u * u;
 }
 
-/** Whether `aim` covers most of `person`: the box is already round them, and their own outline would only double it. */
-export function boxedBy(person: TrackPersonBox, aim: TrackAim): boolean {
+/** Whether `aim` covers most of `person` - a person, or a face: the box is already round them, and their own outline would only double it. */
+export function boxedBy(person: TrackAim, aim: TrackAim): boolean {
   const across = Math.min(person.cx + person.w / 2, aim.cx + aim.w / 2) - Math.max(person.cx - person.w / 2, aim.cx - aim.w / 2);
   const down = Math.min(person.cy + person.h / 2, aim.cy + aim.h / 2) - Math.max(person.cy - person.h / 2, aim.cy - aim.h / 2);
   return across > 0 && down > 0 && across * down > 0.6 * person.w * person.h;

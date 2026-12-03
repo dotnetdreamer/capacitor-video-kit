@@ -26,6 +26,7 @@ export * from './subject-run';
 export * from './overlay-track';
 export * from './track-motion';
 export * from './object-tracker';
+export * from './face-follow';
 
 /**
  * The scenes `labelMedia`'s labels are read into, and the reader itself. Not the editor's, but pure

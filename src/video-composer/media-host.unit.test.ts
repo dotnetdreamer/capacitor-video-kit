@@ -46,6 +46,7 @@ const kit = vi.hoisted(() => {
     thumbnails: vi.fn(async (_request: ThumbnailRequest): Promise<string[]> => ['data:image/jpeg;base64,browser']),
     findSubjects: vi.fn(async (_source: EditorSource, _onProgress: (progress: number) => void): Promise<FindSubjectsResult | null> => null),
     stopFindingSubjects: vi.fn(async (_keep: readonly EditorSource[]) => undefined),
+    faceFinder: vi.fn(async () => null),
     sounds: {
       list: vi.fn(async () => []),
       extract: vi.fn(async () => null),
@@ -707,6 +708,15 @@ describe('looking for subjects', () => {
     const { host, browser } = build();
     expect(host.findSubjects).toBe(browser.findSubjects);
     expect(host.stopFindingSubjects).toBe(browser.stopFindingSubjects);
+  });
+
+  it("offers the page's face finder in a page and on a phone alike, where tracking runs in the page", () => {
+    const page = build();
+    expect(page.host.faceFinder).toBe(page.browser.faceFinder);
+    kit.native = true;
+    const phone = build();
+    expect(phone.host.faceFinder).toBe(phone.browser.faceFinder);
+    kit.native = false;
   });
 
   describe('on a phone', () => {

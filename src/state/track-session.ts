@@ -1,8 +1,9 @@
+import { GLIMPSE_MS, faceLook, faceThat, FaceFollower, lookAlike, type FaceFinder, type FaceStep, type FoundFace } from '../editor/face-follow';
 import { ObjectTracker, type LumaFrame, type TrackerBox, type TrackerState } from '../editor/object-tracker';
 import { TRACKER_WORKER_SOURCE } from '../editor/object-tracker-worker';
 import { coastLost, MAX_TRACK_SAMPLES } from '../editor/overlay-track';
 import type { TrackRunResult } from '../editor/track-motion';
-import { openTrackFrames, TrackStoppedError, type TrackFrame, type TrackFrameSource } from '../video-composer/web/track-frames';
+import { openTrackFrames, TRACK_EDGE, TrackStoppedError, type TrackFrame, type TrackFrameSource } from '../video-composer/web/track-frames';
 
 /**
  * One tracking run: the thing in the box followed through a stretch of its footage, frame by frame,
@@ -18,6 +19,16 @@ import { openTrackFrames, TrackStoppedError, type TrackFrame, type TrackFrameSou
  * last. Where none can be, the tracker runs here, a frame at a time, handing the thread back between
  * frames so the screen keeps drawing. Either way the answers are the same, and Stop is heard between
  * any two frames.
+ *
+ * A box put on a FACE is followed as a face, where there is a finder to follow it with ([TrackRunRequest.faces]):
+ * the finder says where the face is in every frame it can read it, and the tracker only carries it through
+ * the frames it cannot (`face-follow.ts`). Nobody has to ask for that; the run's first frame decides it -
+ * and a caller that knows its box is on a face says so ([TrackRunRequest.faceOnly]), for a run that follows
+ * that face or nothing. Such a run ends where the face does - a cut to another shot, the face gone from the
+ * frame, the finder not having seen it for a second and a half - instead of at the end of its stretch, and
+ * its path is only the part the face was there for: from the finder's first sighting of it to its last, and
+ * either side of those the frames the box tracker's box still showed the face on, a third of a second of
+ * them at most ([whileThere]).
  */
 
 /** What a run is asked to follow. */
@@ -41,6 +52,49 @@ export interface TrackRunRequest {
    * back to it. Absent, a pass runs to its end of the stretch.
    */
   rejoin?: (sourceMs: number, at: { x: number; y: number }) => boolean;
+  /**
+   * A face finder, where the page has one. With it, a box that turns out to be on a face is followed as
+   * that face. Absent or null, everything is followed by its box, as it always was.
+   */
+  faces?: FaceFinder | null;
+  /**
+   * The box is one face's OWN box, as the finder drew it on the frame the run starts from - a layer was let
+   * go on that face, or it was tapped - so the run follows that face or nothing. Where its first frame does
+   * not find a face sitting where the box does and of its size, or there is no finder to find one with,
+   * there is nothing to follow ([TrackRunOutcome.result] is null): never the box as a box, which on a face
+   * slides off it and would hold whatever was put on the face to a patch of picture for as long as the
+   * footage lasts, and never another face that overlaps the one that was picked.
+   */
+  faceOnly?: boolean;
+  /**
+   * How the picked face looked on the frame it was picked on ([faceLook]), where the caller kept it, and its
+   * two eyes there as fractions of the source, where the finder read them. With [faceOnly], the run cuts
+   * its own first frame at the same place and by the same eyes and takes a face there only where the two
+   * are all but the same picture: where the box is says which face was picked, and this says that the frame
+   * the run starts on is the one it was picked on, with that face in it.
+   */
+  faceLook?: Float32Array;
+  faceEyes?: readonly [{ x: number; y: number }, { x: number; y: number }];
+}
+
+/** How a run opens its footage: the page's own decoder at the size it asks for, or frames made up under test. */
+export type OpenTrackFootage = (uri: string, maxEdge?: number) => Promise<TrackFrameSource>;
+
+/** A face is read at least this many pixels across, where the footage has them: under it the finder misses it. */
+const FACE_PIXELS = 48;
+
+/** The longest side a run's frames are ever read at. Four times the pixels of [TRACK_EDGE], and four times the reading. */
+const FACE_EDGE = 1024;
+
+/**
+ * The longest side to read `box`'s footage at, for a face in it to be [FACE_PIXELS] across: [TRACK_EDGE]
+ * for a face a tenth of the frame, more for a smaller one. A face is as wide as it is tall, so the smaller
+ * of the box's two fractions is the one of the frame's longer side.
+ */
+export function faceEdge(box: { w: number; h: number }): number {
+  const share = Math.min(box.w, box.h);
+  if (!(share > 0)) return TRACK_EDGE;
+  return Math.min(FACE_EDGE, Math.max(TRACK_EDGE, Math.ceil(FACE_PIXELS / share / 64) * 64));
 }
 
 /** How many frames in a row a mend's pass must agree with the old path before it hands back to it. */
@@ -60,6 +114,8 @@ export interface TrackRunLive {
   sourceMs: number;
   /** The way this run has come so far, oldest first, as fractions of the source. */
   trail: readonly { x: number; y: number; lost: boolean }[];
+  /** Whether the run is following a face: its first frame found one in the box. */
+  face: boolean;
 }
 
 /** How a run ended. */
@@ -97,16 +153,11 @@ const SLICE_MS = 12;
 
 interface Sample {
   t: number;
-  state: TrackerState;
+  state: FaceStep;
 }
 
 /** [startTrackRun], waited out. */
-export function runTrack(
-  request: TrackRunRequest,
-  onLive: (live: TrackRunLive) => void,
-  signal: AbortSignal,
-  open: (uri: string) => Promise<TrackFrameSource> = openTrackFrames,
-): Promise<TrackRunOutcome> {
+export function runTrack(request: TrackRunRequest, onLive: (live: TrackRunLive) => void, signal: AbortSignal, open: OpenTrackFootage = openTrackFrames): Promise<TrackRunOutcome> {
   return startTrackRun(request, onLive, signal, open).done;
 }
 
@@ -115,30 +166,163 @@ export function runTrack(
  * through `signal` is heard between any two frames of either pass - the frames already read back for the
  * way back included - and the run then settles with what it found.
  */
-export function startTrackRun(
-  request: TrackRunRequest,
-  onLive: (live: TrackRunLive) => void,
-  signal: AbortSignal,
-  open: (uri: string) => Promise<TrackFrameSource> = openTrackFrames,
-): TrackRun {
+export function startTrackRun(request: TrackRunRequest, onLive: (live: TrackRunLive) => void, signal: AbortSignal, open: OpenTrackFootage = openTrackFrames): TrackRun {
   // Both passes' samples, kept where [found] can read them at any moment of either.
   const forward: Sample[] = [];
   const backward: Sample[] = [];
   let shape: FrameShape | null = null;
+  // The face the run turned out to be following, once its first frame has said so.
+  const what: Followed = { face: null };
   const found = (): TrackRunResult | null => {
     if (!shape || forward.length === 0 || forward[0]!.state.lost) return null;
     // The way back was walked backwards; oldest first, it is that walk reversed.
-    const samples: Sample[] = [];
+    let samples: Sample[] = [];
     for (let i = backward.length - 1; i >= 0; i--) samples.push(backward[i]!);
-    return resultOf(request, shape, samples.concat(forward));
+    samples = samples.concat(forward);
+    let glimpse = false;
+    if (what.face) {
+      const there = whileThere(samples);
+      samples = there.samples;
+      glimpse = there.glimpse;
+    }
+    const result = resultOf(request, shape, samples, what.face);
+    if (glimpse) result.glimpse = true;
+    return result;
   };
   const done = (async (): Promise<TrackRunOutcome> => {
-    const source = await open(request.uri);
+    // A face asked for with nothing to see one with: not a frame is read to find that out.
+    if (request.faceOnly && !request.faces) return { result: null, stopped: false };
+    // A small box is read bigger where it may hold a face: the finder needs the pixels.
+    const source = await (request.faces ? open(request.uri, faceEdge(request.box)) : open(request.uri));
     shape = { width: source.width, height: source.height, aspect: source.aspect };
-    const stopped = await follow(request, source, onLive, signal, forward, backward);
+    const stopped = await follow(request, source, onLive, signal, forward, backward, what);
     return { result: found(), stopped };
   })();
   return { found, done };
+}
+
+/** A frame the face was seen on: the finder's own sighting, or the frame after one that the tracker answers between two looks. */
+function sighting(sample: Sample): boolean {
+  return !sample.state.lost && !sample.state.unseen;
+}
+
+/**
+ * A face's samples held to the part it was there for: from its first sighting to its last, and on from each
+ * end through the frames straight after it that the box tracker still had it in, for as long as its word
+ * alone is kept - while what is under its box still looks like the face, and a third of a second past the
+ * finder's own last sighting at most, both of which the follower works out and says ([FaceStep.unsure]) -
+ * a face fading out into the next shot, or blurring as it turns away, is still under its sticker for as
+ * long as it is most of what is there - and never onto a frame the picture changed on, which is the next
+ * shot's. Not the frames it was looked for in with nothing holding it, and not those the tracker went on
+ * answering for past that, or with something else under its box.
+ *
+ * `glimpse` says the sightings themselves span next to nothing: the finder saw the face for an instant.
+ */
+function whileThere(samples: Sample[]): { samples: Sample[]; glimpse: boolean } {
+  let first = 0;
+  let last = samples.length - 1;
+  while (first < last && !sighting(samples[first]!)) first++;
+  while (last > first && !sighting(samples[last]!)) last--;
+  const firstAt = samples[first]!.t;
+  const lastAt = samples[last]!.t;
+  let from = first;
+  let to = last + 1;
+  // Frames the tracker carried the face through while its word alone was still good, whether that word for
+  // where still stands or was taken back at a cut or a quick dissolve - those are carried along at the face's
+  // own speed instead - and not those a slow fade took back, which are lost outright ([unsee]). The pass that
+  // read these read away from the sighting, so the frame the picture changed on is the far one.
+  const carried = (sample: Sample): boolean => !!sample.state.unseen && !sample.state.unsure && !sample.state.changed;
+  while (from > 0 && carried(samples[from - 1]!)) from--;
+  while (to < samples.length && carried(samples[to]!)) to++;
+  return { samples: samples.slice(from, to), glimpse: lastAt - firstAt < GLIMPSE_MS };
+}
+
+/** What a run is following, as its first frame found it: a face, or null for whatever is in the box. */
+interface Followed {
+  face: FoundFace | null;
+}
+
+/** One pass's follower: the box tracker, or a face's. */
+interface Follower {
+  read(frame: LumaFrame, timeMs: number): Promise<FaceStep>;
+  end(): void;
+  readonly here: boolean;
+}
+
+/**
+ * How far a face may sit off a box that is said to be its OWN ([TrackRunRequest.faceOnly]) and still be
+ * that face: its middle this share of the box's width from the box's, and its width within this many times
+ * the box's either way. The box was drawn by the same finder on the same frame, read at another size:
+ * measured over 503 faces of two films, the face it is the box of came back within 0.09 of a width of it
+ * and between 0.90 and 1.09 times its size. A second face overlapping it has its middle most of a face away.
+ */
+const OWN_OFF = 0.15;
+const OWN_SIZE = 1.25;
+
+/**
+ * And how alike the run's first frame has to be, cut where the picked face was and by its eyes, to how that
+ * face looked when it was picked ([TrackRunRequest.faceLook]), where that is known. It is the same frame
+ * read at another size, so it is all but the same picture: measured over the same 503 faces, 0.996 at the
+ * least. Another frame is not: five seconds on, the same cut read 0.41 at most nineteen times in twenty,
+ * and another face on the same frame 0.52 at most. (The face as the run's own finder draws it is no good
+ * for this: it puts the eyes a little differently at each size, and the same face then reads as low as 0.5.)
+ */
+const OWN_LIKE = 0.9;
+
+/** A picked face as a run is told of it: how it looked, and its eyes in the run's own pixels. */
+interface Picked {
+  look?: Float32Array;
+  eyes?: readonly [{ x: number; y: number }, { x: number; y: number }];
+}
+
+/**
+ * The face `box` (the tracker's own pixels) is on in `frame`, or null: one whose middle is inside the box
+ * and that is a good part of it - of two, the one whose middle is nearer the box's. A box drawn round a
+ * whole person has a face in it and is not a box on a face, and is followed as the person it is round.
+ *
+ * With `own`, the box is one face's own box and only that face will do. Where `own.look` says how it
+ * looked, the frame has first to show that at the box ([OWN_LIKE]): the picture the face was picked on, with
+ * the face where it was. Then a face the finder sees has to sit where the box does and be the box's size
+ * ([OWN_OFF], [OWN_SIZE]) - of two that do, the nearer. The face the box was put on, not seen on this frame,
+ * is not made up for by one that overlaps it.
+ *
+ * Either way a face that does not qualify is not in the running: one too big for the box, its middle nearer
+ * the box's than the right one's, does not cost the box the face that fits ([faceThat]).
+ */
+function faceInBox(finder: FaceFinder, frame: LumaFrame, box: TrackerBox, own: Picked | null = null): FoundFace | null {
+  const cx = box.cx + 0.5;
+  const cy = box.cy + 0.5;
+  const short = Math.min(box.w, box.h);
+  const off = (face: FoundFace): number => Math.hypot(face.cx - cx, face.cy - cy);
+  if (own) {
+    if (own.look) {
+      const picked: FoundFace = { cx, cy, w: box.w, h: box.h, score: 1, ...(own.eyes ? { eyes: own.eyes } : {}) };
+      if (lookAlike(faceLook(frame, picked), own.look) < OWN_LIKE) return null;
+    }
+    return faceThat(finder, frame, cx, cy, short, face => {
+      const size = face.w / box.w;
+      return off(face) <= OWN_OFF * box.w && size >= 1 / OWN_SIZE && size <= OWN_SIZE ? -off(face) : null;
+    });
+  }
+  const long = Math.max(box.w, box.h);
+  return faceThat(finder, frame, cx, cy, short, face => {
+    if (Math.abs(face.cx - cx) > box.w / 2 || Math.abs(face.cy - cy) > box.h / 2) return null;
+    return face.w >= 0.4 * short && face.w <= 2.2 * long ? -off(face) : null;
+  });
+}
+
+/** The picked face of `request` as [faceInBox] wants it, for frames `width` by `height`. */
+function picked(request: TrackRunRequest, width: number, height: number): Picked {
+  const out: Picked = {};
+  if (request.faceLook) out.look = request.faceLook;
+  const eyes = request.faceEyes;
+  if (eyes) {
+    out.eyes = [
+      { x: eyes[0].x * width, y: eyes[0].y * height },
+      { x: eyes[1].x * width, y: eyes[1].y * height },
+    ];
+  }
+  return out;
 }
 
 /** Both passes over `source`, into `forward` and `backward`; whether the caller stopped them. Closes `source`. */
@@ -149,6 +333,7 @@ async function follow(
   signal: AbortSignal,
   forward: Sample[],
   backward: Sample[],
+  what: Followed,
 ): Promise<boolean> {
   const yielder = new Yielder();
   const trackers = new RunTrackers(signal);
@@ -176,6 +361,7 @@ async function follow(
         lost: state.lost,
         sourceMs: frame.timeMs,
         trail,
+        face: !!what.face,
       };
     };
 
@@ -195,7 +381,16 @@ async function follow(
     // is followed, and only then is N's answer waited for, so a worker follows while this thread decodes.
     // A frame followed here is done with before the next is asked for, as it always was.
     let stopped = false;
-    const on = trackers.pass(box);
+    const plain = (pass: PassTracker): Follower => ({
+      read: frame => pass.read(frame),
+      end: () => pass.end(),
+      get here() {
+        return pass.here;
+      },
+    });
+    const finder = request.faces ?? null;
+    const flows = (start: TrackerBox) => trackers.pass(start);
+    let on: Follower | null = null;
     const frames = source.frames(request.anchorMs, request.toMs, signal);
     let ahead: Promise<IteratorResult<TrackFrame>> | null = null;
     try {
@@ -203,16 +398,24 @@ async function follow(
       while (!next.done) {
         heard();
         const frame = next.value;
-        const reading = on.read(lumaFrame(frame));
+        if (!on) {
+          // The run's first frame says what it follows: the face the box is on, or the box.
+          if (finder) what.face = faceInBox(finder, lumaFrame(frame), box, request.faceOnly ? picked(request, W, H) : null);
+          // Asked for a face and nothing else: none in the box on this frame is nothing to follow.
+          if (request.faceOnly && !what.face) break;
+          on = what.face && finder ? new FaceFollower(finder, flows, lumaFrame(frame), what.face, frame.timeMs) : plain(trackers.pass(box));
+        }
+        const reading = on.read(lumaFrame(frame), frame.timeMs);
         ahead = frames.next();
         // Met where it is waited for, below; this only keeps a failure that lands first from reading as unhandled.
         ahead.catch(() => undefined);
         const state = await reading;
         if (!on.here) yielder.handedBack();
+        if (state.unseenFrom !== undefined) unsee(forward, state.unseenFrom, frame.timeMs, state.changed === 'fade');
         forward.push({ t: frame.timeMs, state });
         const done = (frame.timeMs - request.anchorMs) / Math.max(1, request.toMs - request.anchorMs);
         onLive(toLive(frame, state, forwardShare * done));
-        if (rejoined(frame.timeMs, state)) break;
+        if (state.gone || rejoined(frame.timeMs, state)) break;
         await yielder.maybe();
         next = await ahead;
         ahead = null;
@@ -221,7 +424,7 @@ async function follow(
       if (!(error instanceof TrackStoppedError)) throw error;
       stopped = true;
     } finally {
-      on.end();
+      on?.end();
       await letGo(frames, ahead);
     }
     if (forward.length === 0 || forward[0]!.state.lost) return stopped;
@@ -230,7 +433,7 @@ async function follow(
     if (!stopped && request.direction === 'both' && request.anchorMs > request.fromMs) {
       trail = [];
       agreed = 0;
-      const back = trackers.pass(box);
+      let back: Follower | null = null;
       try {
         let end = request.anchorMs;
         let started = false;
@@ -246,17 +449,20 @@ async function follow(
           for (let i = chunk.length - 1; i >= 0; i--) {
             heard();
             const frame = chunk[i]!;
-            const state = await back.read(lumaFrame(frame));
+            // The way back starts on the frame the way on did, and follows what that one followed.
+            if (!back) back = what.face && finder ? new FaceFollower(finder, flows, lumaFrame(frame), what.face, frame.timeMs) : plain(trackers.pass(box));
+            const state = await back.read(lumaFrame(frame), frame.timeMs);
             if (!back.here) yielder.handedBack();
             if (!started) {
               // The anchor frame, which the run on already holds: here it only starts the tracker.
               started = true;
               continue;
             }
+            if (state.unseenFrom !== undefined) unsee(backward, state.unseenFrom, frame.timeMs, state.changed === 'fade');
             backward.push({ t: frame.timeMs, state });
             const done = (request.anchorMs - frame.timeMs) / Math.max(1, request.anchorMs - request.fromMs);
             onLive(toLive(frame, state, forwardShare + (1 - forwardShare) * done));
-            if (rejoined(frame.timeMs, state)) {
+            if (state.gone || rejoined(frame.timeMs, state)) {
               met = true;
               break;
             }
@@ -272,7 +478,7 @@ async function follow(
         if (!(error instanceof TrackStoppedError)) throw error;
         stopped = true;
       } finally {
-        back.end();
+        back?.end();
       }
     }
 
@@ -280,6 +486,29 @@ async function follow(
   } finally {
     trackers.close();
     source.close();
+  }
+}
+
+/**
+ * A pass's latest samples marked lost, back as far as instant `fromMs`: a face's follower has said they were
+ * not sightings ([FaceStep.unseenFrom]). `nowMs` is the frame it said so on, either side of `fromMs`
+ * depending on which way the pass reads.
+ *
+ * With `fade`, it said so on seeing one picture fading into another, and those samples are lost outright:
+ * the ones the box tracker alone answered for are no longer its word either, so a path's end does not run
+ * on through them ([whileThere]) - the tracker was following pixels that were on their way to being
+ * somebody else. Taken back at a cut or a quick dissolve they stay the tracker's, on the frames its word
+ * was good for when it gave it - its box still showing the face: a face going out with its shot is still
+ * under its sticker while it is most of what is there.
+ */
+function unsee(samples: Sample[], fromMs: number, nowMs: number, fade = false): void {
+  const lo = Math.min(fromMs, nowMs);
+  const hi = Math.max(fromMs, nowMs);
+  for (let i = samples.length - 1; i >= 0; i--) {
+    const sample = samples[i]!;
+    if (sample.t < lo || sample.t > hi) break;
+    const { unseen: carried, ...rest } = sample.state;
+    sample.state = { ...rest, ...(carried && !fade ? { unseen: true } : {}), lost: true, confidence: 0 };
   }
 }
 
@@ -296,7 +525,7 @@ async function letGo(frames: AsyncGenerator<TrackFrame>, ahead: Promise<unknown>
  * The samples as a run's path: fractions of the source, in time order, how sure each is, the lost frames as
  * spans - and carried along through those, rather than held where the thing was last seen ([coastLost]).
  */
-function resultOf(request: TrackRunRequest, source: FrameShape, samples: Sample[]): TrackRunResult {
+function resultOf(request: TrackRunRequest, source: FrameShape, samples: Sample[], face: FoundFace | null = null): TrackRunResult {
   const every = Math.max(1, Math.ceil(samples.length / MAX_TRACK_SAMPLES));
   const kept: Sample[] = [];
   for (let i = 0; i < samples.length; i += every) {
@@ -317,21 +546,60 @@ function resultOf(request: TrackRunRequest, source: FrameShape, samples: Sample[
     }
   });
   const round5 = (v: number) => Math.round(v * 1e5) / 1e5;
+  const times = kept.map(s => Math.round(s.t));
+  let scale = kept.map(s => s.state.scale);
+  let turn = kept.map(s => s.state.angle);
+  if (face) {
+    // A finder's box breathes a few percent a frame and its eyes a degree or two, on a face doing neither.
+    const seen = kept.map(s => !s.state.lost);
+    scale = settled(times, scale, seen);
+    turn = settled(times, turn, seen);
+  }
   const run: TrackRunResult = {
     clipId: request.clipId,
     clipKey: request.clipKey,
     aspect: source.aspect,
-    box: { w: request.box.w, h: request.box.h },
-    atMs: kept.map(s => Math.round(s.t)),
+    // A face's box is the face's own, as the finder drew it on the first frame: the box put on it was only where to look.
+    box: face ? { w: round5(face.w / source.width), h: round5(face.h / source.height) } : { w: request.box.w, h: request.box.h },
+    atMs: times,
     x: kept.map(s => round5((s.state.cx + 0.5) / source.width)),
     y: kept.map(s => round5((s.state.cy + 0.5) / source.height)),
-    scale: kept.map(s => Math.round(s.state.scale * 1e4) / 1e4),
-    turn: kept.map(s => Math.round(s.state.angle * 100) / 100),
+    scale: scale.map(v => Math.round(v * 1e4) / 1e4),
+    turn: turn.map(v => Math.round(v * 100) / 100),
     sure: kept.map(s => (s.state.lost ? 0 : Math.round(Math.min(1, Math.max(0, s.state.confidence)) * 100))),
     lost,
     anchorMs: Math.round(request.anchorMs),
   };
+  if (face) run.kind = 'face';
   return lost.length > 0 ? coastLost(run, i => !kept[i]!.state.lost) : run;
+}
+
+/** How wide a face's size and tilt are settled over, in ms: the sigma of a Gaussian. */
+const SETTLE_MS = 120;
+
+/**
+ * `values` with each seen sample replaced by the Gaussian-weighted mean of the seen ones round it in time:
+ * the same both ways, so nothing lags. Unseen samples are left as they are, and say nothing to the others.
+ */
+function settled(times: readonly number[], values: readonly number[], seen: readonly boolean[]): number[] {
+  const out = values.slice();
+  const reach = 3 * SETTLE_MS;
+  let lo = 0;
+  for (let i = 0; i < values.length; i++) {
+    if (!seen[i]) continue;
+    while (times[i]! - times[lo]! > reach) lo++;
+    let sum = 0;
+    let weight = 0;
+    for (let j = lo; j < values.length && times[j]! - times[i]! <= reach; j++) {
+      if (!seen[j]) continue;
+      const d = (times[j]! - times[i]!) / SETTLE_MS;
+      const w = Math.exp(-0.5 * d * d);
+      sum += w * values[j]!;
+      weight += w;
+    }
+    out[i] = sum / weight;
+  }
+  return out;
 }
 
 /**

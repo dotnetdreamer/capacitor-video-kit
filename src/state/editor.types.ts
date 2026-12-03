@@ -164,6 +164,12 @@ export interface TrackRunView {
   /** A new track, or a fix of the one shown. */
   mode: 'new' | 'fix';
   /**
+   * The run is following a face, and the track it lands as is named for one: so the row a run fills in
+   * is named as the row it becomes. Said from the start by a run a sticker let go on a face began, and
+   * by any other once its first frame has found the face. Absent is anything else.
+   */
+  face?: boolean;
+  /**
    * 0..1, in whole percent, so the sheet repaints only when the number it shows changes. The frame
    * being read is [EditorStore.trackLive], which changes every frame and only the preview reads.
    */

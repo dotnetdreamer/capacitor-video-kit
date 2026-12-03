@@ -2,7 +2,19 @@ import { describe, expect, it } from 'vitest';
 
 import { MAX_SCALE, MIN_SCALE, compileLayoutMotions, emptyManifest, type EditManifest, type EditTrack, type TrackScene } from '../../editor';
 
-import { aimGripAt, dropTargetAt, dropTargets, gripAim, handleSpot, hitsLayer, pinchedScale, pressBelongsToLayer, type DropTarget, type LayerBox } from './overlay-gestures';
+import {
+  aimGripAt,
+  dropTargetAt,
+  dropTargets,
+  faceTargets,
+  gripAim,
+  handleSpot,
+  hitsLayer,
+  pinchedScale,
+  pressBelongsToLayer,
+  type DropTarget,
+  type LayerBox,
+} from './overlay-gestures';
 
 /**
  * The frame the tests measure on, and a layer centred in it. A 40px-wide square on a 400px frame is
@@ -288,5 +300,23 @@ describe('letting a dragged layer go on a thing', () => {
     expect(dropTargetAt([thing], 0.5, 0.33, 2)?.trackId).toBe('thing');
     expect(dropTargetAt([thing], 0.37, 0.5, 2)?.trackId).toBe('thing');
     expect(dropTargetAt([thing], 0.35, 0.5, 2)).toBeNull();
+  });
+});
+
+describe('the faces a dragged layer can be dropped on', () => {
+  it("are things to drop on like a track's, each marked a face and named one, in the colour its track will take", () => {
+    const [target] = faceTargets([{ id: 'face-1', cx: 0.4, cy: 0.3, w: 0.2, h: 0.1, source: { clipId: 'a', cx: 0.4, cy: 0.3, w: 0.2, h: 0.1 } }], 3);
+    expect(target).toMatchObject({ trackId: 'face-1', name: 'Face', hue: 3, face: true, cx: 0.4, cy: 0.3 });
+    expect(target!.left).toBeCloseTo(0.3, 6);
+    expect(target!.right).toBeCloseTo(0.5, 6);
+    expect(target!.top).toBeCloseTo(0.25, 6);
+    expect(target!.bottom).toBeCloseTo(0.35, 6);
+    expect(target!.corners).toHaveLength(4);
+    expect(target!.corners[2]!.x).toBeCloseTo(0.5, 6);
+    expect(target!.corners[2]!.y).toBeCloseTo(0.35, 6);
+  });
+
+  it('are none where no face was found', () => {
+    expect(faceTargets([], 0)).toEqual([]);
   });
 });

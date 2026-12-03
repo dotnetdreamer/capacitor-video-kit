@@ -169,10 +169,13 @@ export function normaliseTrackLook(value: unknown): TrackLook | undefined {
   return amount > 0 ? { kind: kind as TrackLook['kind'], amount } : undefined;
 }
 
-/** "Track 1", "Track 2", ...: the name a new track lands with, the lowest number no track of the post is called. */
-export function nextTrackName(tracks: readonly Pick<EditTrack, 'name'>[]): string {
+/**
+ * "Track 1", "Track 2", ...: the name a new track lands with, the lowest number no track of the post is
+ * called. `word` is what it is a track of where the run knows: a face is "Face 1".
+ */
+export function nextTrackName(tracks: readonly Pick<EditTrack, 'name'>[], word = 'Track'): string {
   const taken = new Set(tracks.map(t => t.name));
-  for (let n = 1; ; n++) if (!taken.has(`Track ${n}`)) return `Track ${n}`;
+  for (let n = 1; ; n++) if (!taken.has(`${word} ${n}`)) return `${word} ${n}`;
 }
 
 /**
