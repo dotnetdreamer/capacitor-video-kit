@@ -107,7 +107,7 @@ One element, four properties, two events.
 
 | Event | Detail | When |
 |---|---|---|
-| `veDone` | `VideoEditorResult` | The customer tapped Next and the render, if there was one, finished. |
+| `veDone` | `VideoEditorResult` | The customer tapped Next and the render, if there was one, finished. After a render it comes once the export screen has played its ending, a tick held for a second and a half. |
 | `veCancel` | `EditorCancelReason`, `'back'` or `'exit'` | They left without a video. Two reasons because a host's own navigation has to tell a back press from a discard. Back on an edit with changes asks first: "Discard edits?", or "Save and exit?" on a host that keeps drafts and says so with `editing.savesDrafts` ([The edits the host settles](editor-customization.md#the-edits-the-host-settles)). |
 
 ```ts
@@ -117,8 +117,19 @@ interface VideoEditorResult {
   manifest: EditManifest;
   /** Absent when there was nothing to render. A single untouched clip is not re-encoded. */
   stitched?: EditorSource;
+  /**
+   * Where the export screen's ticked disc was as it handed over, in viewport pixels, with its
+   * colour: for a host whose next screen grows the video out of the disc rather than cutting to it.
+   * Only after a render whose screen played its ending.
+   */
+  handOver?: { x: number; y: number; radius: number; colour: string };
 }
 ```
+
+While a render runs, the export screen plays the post in its ring, from the top and round again,
+with nothing heard: it is the editor's own preview, so a host's render shares the device with one
+playing preview. The editor seen through the screen stays exactly as it was left, and the playhead is
+back where it was when the screen goes. A customer who has asked for less motion gets a still instead.
 
 All four properties are objects or numbers, so they are set as **DOM properties, not attributes**.
 Every framework wrapper here does that for you; a plain page writes `element.sources = [...]`.

@@ -81,6 +81,7 @@ export type {
   ThumbnailRequest,
   VideoEditorHost,
   VideoEditorResult,
+  ExportHandOver,
 } from './host/host.types';
 export { RenderFailedError } from './host/host.types';
 export { browserMediaHost, browserSoundLibrary, envSafeAreaInsets, pickMediaFiles, resolveEditorHost, visualViewportKeyboard } from './host/defaults';

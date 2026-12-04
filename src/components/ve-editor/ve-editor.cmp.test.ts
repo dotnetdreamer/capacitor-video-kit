@@ -1,8 +1,10 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { BufferTarget, CanvasSource, Mp4OutputFormat, Output, Quality } from 'mediabunny';
+import { afterEach, describe, expect, it, vi, type TestContext } from 'vitest';
 
 import type { EditorContext } from '../../bridge/editor-context';
-import { defaultClipEdit, emptyManifest, type EditManifest } from '../../editor';
+import { defaultClipEdit, emptyManifest, type EditManifest, type EditOverlay } from '../../editor';
 import type { EditorRenderHost, EditorSource, RenderRequest, SoundCategory, VideoEditorHost } from '../../host/host.types';
+import type { EditorPlayer } from '../../state/editor.types';
 
 /*
  * A browser rather than the mock DOM, because what is pinned here is a MEASUREMENT: where the bottom
@@ -58,14 +60,19 @@ function manifest(): EditManifest {
   };
 }
 
-async function mount(host: VideoEditorHost = HOST, screen = SCREEN, post: EditManifest = manifest()): Promise<{ editor: HTMLElement; window: DOMRect }> {
+async function mount(
+  host: VideoEditorHost = HOST,
+  screen = SCREEN,
+  post: EditManifest = manifest(),
+  sources: EditorSource[] = SOURCES,
+): Promise<{ editor: HTMLElement; window: DOMRect }> {
   /* The WebView's own window, which is what the editor is told to be the height of. */
   const column = document.createElement('div');
   column.style.cssText = `width: ${screen.width}px; height: ${screen.height}px`;
   document.body.append(column);
 
   const editor = document.createElement('ve-editor');
-  Object.assign(editor, { sources: SOURCES, manifest: post, host });
+  Object.assign(editor, { sources, manifest: post, host });
   column.append(editor);
 
   mounted.push(column);
@@ -183,9 +190,12 @@ function heldRender() {
 }
 
 /*
- * The export screen: a still of the post with the figure on it, and a wash over the part still to
- * be built that draws back as the figure climbs. Its arrow is the way out of a render, and the way
- * out has to leave the edit exactly as it was.
+ * The export screen: the editor dimmed under it, and a show drawn over it on a canvas - the drop
+ * that becomes a ring round the post, the timeline dripping in as the figure climbs, a tick when the
+ * video is done. Its Cancel is the way out of a render, and the way out has to leave the edit
+ * exactly as it was. The show takes its time at both ends, which is what the longer waits are for:
+ * the ring opens two seconds in and the tick holds a second and a half, and a cancel flies home for
+ * about one.
  */
 describe('ve-editor while the video is built', () => {
   const RENDERED: EditorSource = { key: 'edited', fileName: 'edited.mp4' };
@@ -201,17 +211,21 @@ describe('ve-editor while the video is built', () => {
     return { editor, held, done };
   }
 
-  it('shows the figure on the still, and washes out only what is still to come', async () => {
+  it('reads the progress out, draws the show over the editor, and takes the focus', async () => {
     const { editor, held } = await exporting();
 
     held.report(0.4);
-    await until('the figure to move', () => inside(editor, '.ve__export-pct')?.textContent === '40%');
+    await until('the figure to move', () => inside(editor, '.ve__export-words')?.getAttribute('aria-valuenow') === '40');
 
-    const bar = inside(editor, '.ve__export-still')!;
+    const bar = inside(editor, '.ve__export-words')!;
     expect(bar.getAttribute('role')).toBe('progressbar');
-    expect(bar.getAttribute('aria-valuenow')).toBe('40');
-    // Sixty per cent of the still is left to build, so sixty per cent of it is under the wash.
-    expect(inside<HTMLElement>(editor, '.ve__export-wash')!.style.transform).toBe('scaleX(0.6)');
+    expect(bar.getAttribute('aria-label')).toBe('Exporting video...');
+    // The hint is drawn by the show and read out as the bar's description.
+    const hint = editor.shadowRoot!.getElementById(bar.getAttribute('aria-describedby')!);
+    expect(hint?.textContent?.trim()).toBe('Stay on this screen until your video is ready');
+    // The show has a canvas the size of the screen, at the screen's pixel density.
+    const canvas = inside<HTMLCanvasElement>(editor, '.ve__export-show')!;
+    await until('the show to size its canvas', () => canvas.width > 0 && canvas.height > 0);
     // The editor is still there under it, hidden rather than gone.
     expect(inside(editor, '.ve')!.getAttribute('aria-hidden')).toBe('true');
     expect(inside(editor, 've-toolbar')).not.toBeNull();
@@ -220,11 +234,14 @@ describe('ve-editor while the video is built', () => {
     expect(editor.shadowRoot!.activeElement).toBe(bar);
   });
 
-  it('calls the render off from its arrow and goes back to the edit, asking nothing', async () => {
+  it('calls the render off from Cancel and goes back to the edit, asking nothing', async () => {
     const { editor, held, done } = await exporting();
 
-    inside<HTMLButtonElement>(editor, '.ve__export-back')!.click();
-    await until('the export screen to go', () => !inside(editor, '.ve__export'));
+    inside<HTMLButtonElement>(editor, '.ve__export-cancel')!.click();
+    // The encode stops at once; only the screen takes its time, flying the drops home.
+    expect(held.aborted()).toBe(true);
+    expect(inside(editor, '.ve__export')).not.toBeNull();
+    await until('the export screen to go', () => !inside(editor, '.ve__export'), 4000);
 
     expect(held.aborted()).toBe(true);
     expect(inside(editor, '.ve')!.hasAttribute('aria-hidden')).toBe(false);
@@ -243,20 +260,50 @@ describe('ve-editor while the video is built', () => {
   it('ignores a file that lands after the render was called off', async () => {
     const { editor, held, done } = await exporting();
 
-    inside<HTMLButtonElement>(editor, '.ve__export-back')!.click();
-    await until('the export screen to go', () => !inside(editor, '.ve__export'));
+    inside<HTMLButtonElement>(editor, '.ve__export-cancel')!.click();
+    // Landing during the flight home, and again once the edit is back: neither hands anything over.
     held.finish(RENDERED);
+    await until('the export screen to go', () => !inside(editor, '.ve__export'), 4000);
     await new Promise(resolve => setTimeout(resolve, 50));
 
     expect(done.length).toBe(0);
   });
 
-  it('hands the finished video over when the render completes', async () => {
-    const { held, done } = await exporting();
+  it('a second Cancel on the way home changes nothing', async () => {
+    const { editor, held, done } = await exporting();
+
+    inside<HTMLButtonElement>(editor, '.ve__export-cancel')!.click();
+    await new Promise(resolve => setTimeout(resolve, 200));
+    inside<HTMLButtonElement>(editor, '.ve__export-cancel')?.click();
+    await until('the export screen to go', () => !inside(editor, '.ve__export'), 4000);
+
+    expect(held.renders()).toBe(1);
+    expect(done.length).toBe(0);
+    expect(inside(editor, 've-alert')).toBeNull();
+  });
+
+  it('hands the finished video over once the tick has played, not before', async () => {
+    const { editor, held, done } = await exporting();
 
     held.finish(RENDERED);
-    await until('the editor to finish', () => done.length > 0);
+    // The screen is still up, ringing and ticking: the host's next screen waits for it.
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(done.length).toBe(0);
+    expect(inside(editor, '.ve__export')).not.toBeNull();
+    await until('the editor to finish', () => done.length > 0, 8000);
 
+    expect(done[0].detail.stitched).toBe(RENDERED);
+  });
+
+  it('does not let Cancel throw a finished video away while it ticks', async () => {
+    const { editor, held, done } = await exporting();
+
+    held.finish(RENDERED);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    inside<HTMLButtonElement>(editor, '.ve__export-cancel')!.click();
+    await until('the editor to finish', () => done.length > 0, 8000);
+
+    expect(held.aborted()).toBe(false);
     expect(done[0].detail.stitched).toBe(RENDERED);
   });
 
@@ -266,6 +313,333 @@ describe('ve-editor while the video is built', () => {
     expect(held.request()).not.toHaveProperty('maxBytes');
   });
 });
+
+/*
+ * The post playing in the export screen's ring, as it plays in the screen this one copies: the
+ * preview itself, from the top and round again with nothing heard, drawn into the ring on every
+ * frame - and the edit given back paused where it was left. Real footage, because what is pinned is
+ * a ring whose picture MOVES: a still in it is what was sent back.
+ */
+describe('ve-editor playing the post in the export ring', () => {
+  const RENDERED: EditorSource = { key: 'edited', fileName: 'edited.mp4' };
+  const FOOTAGE_MS = 3000;
+  const LEFT_AT_MS = 1200;
+  const footage: string[] = [];
+
+  afterEach(() => {
+    for (const url of footage.splice(0)) URL.revokeObjectURL(url);
+    vi.restoreAllMocks();
+  });
+
+  /**
+   * Three seconds of red whose level steps through eight values, one a frame: a spot on it that
+   * stops changing is a picture that has frozen. Built as `ve-preview.cmp.test.ts` builds its own
+   * rather than shared with it, for the reason given there.
+   */
+  async function movingFootage(): Promise<string> {
+    const canvas = document.createElement('canvas');
+    canvas.width = 160;
+    canvas.height = 160;
+    const paint = canvas.getContext('2d');
+    if (!paint) throw new Error('no canvas');
+    const output = new Output({ format: new Mp4OutputFormat({ fastStart: 'in-memory' }), target: new BufferTarget() });
+    const source = new CanvasSource(canvas, { codec: 'avc', quality: new Quality({ bitrate: 1_000_000 }) });
+    output.addVideoTrack(source);
+    await output.start();
+    for (let i = 0; i < (FOOTAGE_MS / 1000) * 30; i++) {
+      paint.fillStyle = `rgb(${190 + (i % 8) * 8}, 0, 0)`;
+      paint.fillRect(0, 0, 160, 160);
+      await source.add(i / 30, 1 / 30);
+    }
+    await output.finalize();
+    const buffer = (output.target as BufferTarget).buffer;
+    if (!buffer) throw new Error('no footage');
+    const url = URL.createObjectURL(new Blob([buffer], { type: 'video/mp4' }));
+    footage.push(url);
+    return url;
+  }
+
+  /**
+   * The editor on that footage, its preview showing it and the playhead left part way in, and Next
+   * tapped. `beforeTap` runs just before the tap.
+   */
+  async function exportingFootage(beforeTap?: (editor: HTMLElement, store: EditorContext['store']) => void, overlays: EditOverlay[] = []) {
+    const held = heldRender();
+    const host: VideoEditorHost = { ...held.host, media: { ...HOST.media!, probeDuration: async () => FOOTAGE_MS } };
+    const post: EditManifest = { ...emptyManifest(), clips: [defaultClipEdit('clip-a', FOOTAGE_MS, 'seg-a')], overlays };
+    const { editor } = await mount(host, SCREEN, post, [{ key: 'clip-a', fileName: 'a.mp4', playbackUrl: await movingFootage() }]);
+    // The editor's own store, as its preview is handed it.
+    const store = inside<HTMLElement & { ctx: EditorContext }>(editor, 've-preview')!.ctx.store;
+    await until('the preview to set itself up', () => store.hasPlayer, 6000);
+    store.seek(LEFT_AT_MS);
+    await until('the footage on the preview', () => previewRed(editor) !== null, 6000);
+    await until("the post's layers drawn", () => overlays.every(overlay => store.bitmaps.value.has(overlay.id)), 6000);
+    const done: CustomEvent[] = [];
+    editor.addEventListener('veDone', event => done.push(event as CustomEvent));
+    beforeTap?.(editor, store);
+    inside<HTMLButtonElement>(editor, '.ve__round--next')!.click();
+    await until('the render to start', held.started);
+    return { editor, held, store, done };
+  }
+
+  /** The red in the middle of the preview's own picture; null while the footage is not on it. */
+  function previewRed(editor: HTMLElement): number | null {
+    const canvas = inside(editor, 've-preview')?.querySelector<HTMLCanvasElement>('canvas.pv__canvas');
+    if (!canvas?.width) return null;
+    const copy = document.createElement('canvas');
+    copy.width = canvas.width;
+    copy.height = canvas.height;
+    const paint = copy.getContext('2d', { willReadFrequently: true })!;
+    paint.drawImage(canvas, 0, 0);
+    const [r, g, b] = paint.getImageData(Math.floor(canvas.width / 2), Math.floor(canvas.height / 2), 1, 1).data;
+    return r > 150 && g < 90 && b < 90 ? r : null;
+  }
+
+  /** How many different reds the ring shows over a second: one is a picture standing still. */
+  async function ringReds(editor: HTMLElement): Promise<number> {
+    return (await watchRing(editor)).ring.size;
+  }
+
+  /**
+   * A second of the ring's reds, and of the reds the customer sees in the preview through the
+   * screen at the same moments - the held copy of the picture where it is shown, the picture itself
+   * where not.
+   */
+  async function watchRing(editor: HTMLElement): Promise<{ ring: Set<number>; shown: Set<number | null> }> {
+    await until('the post in the ring', () => ringRed(editor) !== null, 8000);
+    const ring = new Set<number>();
+    const shown = new Set<number | null>();
+    const from = performance.now();
+    while (performance.now() - from < 1000) {
+      const red = ringRed(editor);
+      if (red !== null) ring.add(red);
+      shown.add(shownRed(editor));
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    }
+    return { ring, shown };
+  }
+
+  /** Whether the ring shows the green band at the spot [ringRed] reads. */
+  function ringGreen(editor: HTMLElement): boolean {
+    const canvas = inside<HTMLCanvasElement>(editor, '.ve__export-show');
+    const screen = inside(editor, '.ve__export');
+    if (!canvas || !screen || !canvas.width) return false;
+    const ringY = parseFloat(getComputedStyle(screen).getPropertyValue('--ve-export-ring-y'));
+    if (!Number.isFinite(ringY)) return false;
+    const box = canvas.getBoundingClientRect();
+    const scale = canvas.width / box.width;
+    const [r, g, b] = canvas.getContext('2d')!.getImageData(Math.round((box.width / 2 - 18) * scale), Math.round((ringY + 18) * scale), 1, 1).data;
+    return g > 150 && r < 90 && b < 90;
+  }
+
+  /** The preview's held copy of its picture; see `ve-preview`'s `holdPicture`. */
+  function heldPicture(editor: HTMLElement): HTMLCanvasElement {
+    return inside(editor, 've-preview')!.querySelector<HTMLCanvasElement>('canvas.pv__held')!;
+  }
+
+  /** The red in the middle of what the preview shows: its held copy while that is up, else the picture. */
+  function shownRed(editor: HTMLElement): number | null {
+    const held = heldPicture(editor);
+    return held.hidden ? previewRed(editor) : canvasRed(held);
+  }
+
+  function canvasRed(canvas: HTMLCanvasElement): number | null {
+    if (!canvas.width) return null;
+    const [r, g, b] = canvas.getContext('2d')!.getImageData(Math.floor(canvas.width / 2), Math.floor(canvas.height / 2), 1, 1).data;
+    return r > 150 && g < 90 && b < 90 ? r : null;
+  }
+
+  function clockText(editor: HTMLElement): string | null | undefined {
+    return inside(editor, '.ve__clock-now')?.textContent;
+  }
+
+  function timelineScroll(editor: HTMLElement): number | undefined {
+    return inside(editor, 've-timeline')?.shadowRoot?.querySelector<HTMLElement>('.tl__scroller')?.scrollLeft;
+  }
+
+  /** The clip's element in the preview: its sound is what would be heard. */
+  function clipElement(editor: HTMLElement): HTMLVideoElement {
+    return inside(editor, 've-preview')!.querySelector<HTMLVideoElement>('video[data-deck="a"]')!;
+  }
+
+  /**
+   * The red of the post in the ring, read off the show's canvas down and left of the ring's middle,
+   * where nothing landing in the ring reaches; null while the post is not what is there.
+   */
+  function ringRed(editor: HTMLElement): number | null {
+    const canvas = inside<HTMLCanvasElement>(editor, '.ve__export-show');
+    const screen = inside(editor, '.ve__export');
+    if (!canvas || !screen || !canvas.width) return null;
+    const ringY = parseFloat(getComputedStyle(screen).getPropertyValue('--ve-export-ring-y'));
+    if (!Number.isFinite(ringY)) return null;
+    const box = canvas.getBoundingClientRect();
+    const scale = canvas.width / box.width;
+    const [r, g, b] = canvas.getContext('2d')!.getImageData(Math.round((box.width / 2 - 18) * scale), Math.round((ringY + 18) * scale), 1, 1).data;
+    return r > 150 && g < 90 && b < 90 ? r : null;
+  }
+
+  it('plays the post in the ring with nothing heard, holds the editor still behind it, and gives the edit back where it was left', async ctx => {
+    needs(ctx, canDecodeAvc(), 'this browser cannot decode H.264');
+    let before: { red: number | null; clock: string | null | undefined; scroll: number | undefined } = { red: null, clock: null, scroll: undefined };
+    const { editor, held, store, done } = await exportingFootage(editor => {
+      before = { red: previewRed(editor), clock: clockText(editor), scroll: timelineScroll(editor) };
+    });
+    expect(before.red).not.toBeNull();
+    expect(before.scroll).toBeGreaterThan(0);
+
+    // From the top, started in the tap, and silenced.
+    expect(store.playheadMs.value).toBeLessThan(LEFT_AT_MS);
+    expect(store.heldAtMs.value).toBe(LEFT_AT_MS);
+    await until('the post to play', () => store.playing.value, 4000);
+    expect(clipElement(editor).muted).toBe(true);
+
+    // The ring opens a couple of seconds in, and the picture in it moves from then on - while the
+    // editor seen through the screen stands where it was left, as the post's own does: the picture
+    // held as it was, the clock and the timeline where they were, and Play still Play.
+    const watched = await watchRing(editor);
+    expect(watched.ring.size).toBeGreaterThanOrEqual(4);
+    expect([...watched.shown]).toEqual([before.red]);
+    expect(clockText(editor)).toBe(before.clock);
+    expect(timelineScroll(editor)).toBe(before.scroll);
+    expect(inside(editor, '.ve__play')!.getAttribute('aria-label')).toBe('Play');
+
+    // Round again at the end rather than stopped there.
+    await until('the end of the post', () => store.playheadMs.value > FOOTAGE_MS - 500, 6000);
+    await until('the post from the top again', () => store.playing.value && store.playheadMs.value < 1000, 4000);
+
+    inside<HTMLButtonElement>(editor, '.ve__export-cancel')!.click();
+    await until('the export screen to go', () => !inside(editor, '.ve__export'), 4000);
+    await new Promise(resolve => setTimeout(resolve, 100));
+
+    expect(held.aborted()).toBe(true);
+    expect(done.length).toBe(0);
+    expect(store.playing.value).toBe(false);
+    expect(store.heldAtMs.value).toBe(null);
+    expect(store.playheadMs.value).toBe(LEFT_AT_MS);
+    expect(clipElement(editor).muted).toBe(false);
+    // The held copy goes once the picture under it is back at that moment, which it then shows.
+    await until('the held picture to go', () => heldPicture(editor).hidden, 3000);
+    expect(Math.abs((previewRed(editor) ?? 0) - (before.red ?? 0))).toBeLessThanOrEqual(2);
+    expect(clockText(editor)).toBe(before.clock);
+    expect(timelineScroll(editor)).toBe(before.scroll);
+  }, 30_000);
+
+  it('plays in the ring all the same when Next is tapped before the preview has set itself up', async ctx => {
+    needs(ctx, canDecodeAvc(), 'this browser cannot decode H.264');
+    // What a preview still setting itself up looks like from the editor: no player in the store and
+    // no picture to give. The two come together, from the one call that sets it up.
+    let player: EditorPlayer | null = null;
+    let view: (HTMLElement & { picture?: () => Promise<HTMLCanvasElement | null> }) | null = null;
+    const { editor, store } = await exportingFootage((editor, store) => {
+      player = (store as unknown as { player: EditorPlayer | null }).player;
+      view = inside(editor, 've-preview');
+      store.attachPlayer(null);
+      // Its own property over the element's method, which Stencil makes read-only.
+      Object.defineProperty(view, 'picture', { value: async () => null, configurable: true });
+    });
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(store.playing.value).toBe(false);
+
+    delete view!.picture;
+    store.attachPlayer(player);
+    await until('the post to play', () => store.playing.value, 4000);
+    expect(clipElement(editor).muted).toBe(true);
+    expect(await ringReds(editor)).toBeGreaterThanOrEqual(4);
+  }, 30_000);
+
+  it("draws the post's layers into the ring where the render puts them, while they are on screen", async ctx => {
+    needs(ctx, canDecodeAvc(), 'this browser cannot decode H.264');
+    // A green band across the frame below its middle - over the spot the ring is read at - on screen
+    // for the footage's first second and a half. Its picture is a plain green PNG.
+    const swatch = document.createElement('canvas');
+    swatch.width = 200;
+    swatch.height = 100;
+    const paint = swatch.getContext('2d')!;
+    paint.fillStyle = 'rgb(0, 200, 0)';
+    paint.fillRect(0, 0, 200, 100);
+    const band: EditOverlay = { id: 'band', kind: 'image', cx: 0.5, cy: 0.6, scale: 2, rotationDeg: 0, opacity: 1, startMs: 0, endMs: 1500, uri: swatch.toDataURL('image/png'), fileName: 'band.png', aspect: 2 };
+    const { editor, store } = await exportingFootage(undefined, [band]);
+
+    await until('the ring to open', () => ringRed(editor) !== null || ringGreen(editor), 8000);
+    const seen: { at: number; green: boolean; red: boolean }[] = [];
+    const from = performance.now();
+    // Longer than the footage, which goes round again, so both halves come by.
+    while (performance.now() - from < 3600) {
+      seen.push({ at: store.playheadMs.value, green: ringGreen(editor), red: ringRed(editor) !== null });
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    }
+    // Well inside each half: the ring is drawn at the playhead of the frame before.
+    const on = seen.filter(sample => sample.at > 200 && sample.at < 1300);
+    const off = seen.filter(sample => sample.at > 1700 && sample.at < 2800);
+    expect(on.length).toBeGreaterThan(5);
+    expect(off.length).toBeGreaterThan(5);
+    // The band where the render puts it while it is on, and the footage through where it was after.
+    expect(on.filter(sample => sample.red)).toEqual([]);
+    expect(on.filter(sample => sample.green).length).toBeGreaterThanOrEqual(on.length * 0.8);
+    expect(off.filter(sample => sample.green)).toEqual([]);
+    expect(off.filter(sample => sample.red).length).toBeGreaterThanOrEqual(off.length * 0.8);
+  }, 30_000);
+
+  it('stops once the finished video is handed over', async ctx => {
+    needs(ctx, canDecodeAvc(), 'this browser cannot decode H.264');
+    const { held, store, done } = await exportingFootage();
+    await until('the post to play', () => store.playing.value, 4000);
+
+    held.finish(RENDERED);
+    await until('the editor to finish', () => done.length > 0, 8000);
+
+    expect(done[0].detail.stitched).toBe(RENDERED);
+    expect(store.playing.value).toBe(false);
+    expect(store.heldAtMs.value).toBe(null);
+  }, 20_000);
+
+  it('stops before asking what to do about a render that failed', async ctx => {
+    needs(ctx, canDecodeAvc(), 'this browser cannot decode H.264');
+    const { editor, held, store } = await exportingFootage();
+    await until('the post to play', () => store.playing.value, 4000);
+
+    held.fail(new Error('the encoder gave up'));
+    await until('the question', () => !!inside(editor, 've-alert'), 4000);
+
+    expect(store.playing.value).toBe(false);
+    expect(store.heldAtMs.value).toBe(null);
+    expect(store.playheadMs.value).toBe(LEFT_AT_MS);
+  }, 20_000);
+
+  it('plays nothing, and keeps a still in the ring, for somebody who asked for less motion', async ctx => {
+    needs(ctx, canDecodeAvc(), 'this browser cannot decode H.264');
+    const real = window.matchMedia.bind(window);
+    vi.spyOn(window, 'matchMedia').mockImplementation(query =>
+      query.includes('prefers-reduced-motion: reduce')
+        ? ({ matches: true, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false } as MediaQueryList)
+        : real(query),
+    );
+    const { editor, store } = await exportingFootage();
+
+    await until('the post in the ring', () => ringRed(editor) !== null, 4000);
+    const first = ringRed(editor);
+    await new Promise(resolve => setTimeout(resolve, 500));
+
+    expect(store.playing.value).toBe(false);
+    expect(store.heldAtMs.value).toBe(null);
+    expect(heldPicture(editor).hidden).toBe(true);
+    expect(store.playheadMs.value).toBe(LEFT_AT_MS);
+    expect(ringRed(editor)).toBe(first);
+  }, 20_000);
+});
+
+/**
+ * Whether this browser can DECODE H.264 at all, which the footage above needs - not the same
+ * question as whether it can encode it; see `ve-preview.cmp.test.ts`.
+ */
+function canDecodeAvc(): boolean {
+  return document.createElement('video').canPlayType('video/mp4; codecs="avc1.42E01E"') !== '';
+}
+
+/** Marks the case skipped with its reason rather than returning a tick for work it did not do. */
+function needs(ctx: TestContext, able: boolean, why: string): void {
+  if (!able) ctx.skip(why);
+}
 
 /*
  * A host's upload limit. The editor hands it to the render, which is what holds the file to it, and

@@ -19,6 +19,9 @@ import { PreviewPlayer } from './preview-player';
 import { SubjectOverlay } from './subject-overlay';
 import { zoomArea, zoomLevelLabel } from './zoom-area';
 
+/** The longest the picture held over the preview waits for the picture under it; see [releasePicture]. */
+const HELD_RELEASE_WAIT_MS = 1500;
+
 /**
  * One layer as the render places it AT REST. Positions and sizes are percentages of the frame; the
  * centre, angle and opacity are also kept as the numbers they came from, for [LayerMotion] to move
@@ -240,6 +243,20 @@ export class VePreview implements EditorPlayer {
   private readonly keepCanvas = (el?: HTMLElement) => {
     this.canvasEl = el as HTMLCanvasElement | undefined;
   };
+  /**
+   * The picture as it was, laid over the picture while the post plays out of sight
+   * ([EditorStore.heldAtMs]) - the export screen's ring draws the moving one, and through the screen
+   * the editor has to stand still. Shown and hidden here rather than by a render, because a render
+   * comes a frame later and the picture under it may have moved on by then.
+   */
+  private heldEl?: HTMLCanvasElement;
+  private readonly keepHeld = (el?: HTMLElement) => {
+    // Hidden from the start, and only a hold shows it: see [holdPicture].
+    if (el && el !== this.heldEl) el.hidden = true;
+    this.heldEl = el as HTMLCanvasElement | undefined;
+  };
+  /** Bumped by every hold, so a release still waiting for the picture is called off by the next one. */
+  private holds = 0;
   /** The Focus sheet's outlines of the subjects; see [SubjectOverlay]. */
   private subjectsEl?: HTMLCanvasElement;
   private subjects: SubjectOverlay | null = null;
@@ -300,9 +317,10 @@ export class VePreview implements EditorPlayer {
   /**
    * What makes the layers MOVE: a text popping in, a sticker pulsing. Each moving layer's `<img>` is
    * written directly, frame by frame, over the resting place the vdom gives it; see [LayerMotion].
-   * Read off the player's clock, so a layer moves in step with the picture under it.
+   * Read off the player's clock, so a layer moves in step with the picture under it - or held, while
+   * the post plays out of sight ([EditorStore.heldAtMs]), where the editor stands still.
    */
-  private readonly motion = new LayerMotion(() => this.player?.instantMs() ?? this.ctx.store.playheadMs.value);
+  private readonly motion = new LayerMotion(() => this.ctx.store.heldAtMs.peek() ?? this.player?.instantMs() ?? this.ctx.store.playheadMs.value);
 
   /** A photo layer's cutout arriving: the photo as it was, fading off the cut-out one ([PhotoReveals]). */
   private readonly reveals = new PhotoReveals(() => this.ctx.store.cutoutReveals.peek());
@@ -328,7 +346,7 @@ export class VePreview implements EditorPlayer {
    * when a layer actually appears or disappears.
    */
   private readonly visibleKey = computed(() => {
-    const at = this.ctx.store.playheadMs.value;
+    const at = this.ctx.store.heldAtMs.value ?? this.ctx.store.playheadMs.value;
     const total = this.ctx.store.totalMs.value;
     let key = '';
     for (const overlay of this.overlays.value) {
@@ -347,9 +365,11 @@ export class VePreview implements EditorPlayer {
         music: m.music,
         voiceovers: m.voiceovers,
         recording: this.ctx.store.recordingFromMs.value !== null,
+        // The post playing out of sight, heard by nobody.
+        silent: this.ctx.store.heldAtMs.value !== null,
       };
     },
-    (a, b) => a.originalMuted === b.originalMuted && a.music === b.music && a.voiceovers === b.voiceovers && a.recording === b.recording,
+    (a, b) => a.originalMuted === b.originalMuted && a.music === b.music && a.voiceovers === b.voiceovers && a.recording === b.recording && a.silent === b.silent,
   );
 
   /**
@@ -891,14 +911,25 @@ export class VePreview implements EditorPlayer {
       ),
     );
 
-    // Playing is a frame per animation frame; stopped is on demand. Nothing is drawn on a timer.
+    // Playing is a frame per animation frame; stopped is on demand. Nothing is drawn on a timer. The
+    // picture goes on being drawn while the post plays out of sight - the export screen's ring draws
+    // it - and the layers, which only the editor shows, stand still.
     this.disposers.push(
       deferredEffect(
-        () => store.playing.value,
-        playing => {
+        () => [store.playing.value, store.heldAtMs.value !== null] as const,
+        ([playing, held]) => {
           this.canvas?.setPlaying(playing);
-          this.motion.setPlaying(playing);
+          this.motion.setPlaying(playing && !held);
         },
+      ),
+    );
+
+    // The picture held over itself while the post plays out of sight, and let go once the picture
+    // under it is back where the playhead is; see [holdPicture].
+    this.disposers.push(
+      deferredEffect(
+        () => store.heldAtMs.value !== null,
+        held => (held ? this.holdPicture() : this.releasePicture()),
       ),
     );
 
@@ -906,7 +937,7 @@ export class VePreview implements EditorPlayer {
     // and a move or a preset changed under a paused playhead. Playing, the frame loop has it.
     this.disposers.push(
       deferredEffect(
-        () => [store.playheadMs.value, store.overlayMotions.value] as const,
+        () => [store.heldAtMs.value ?? store.playheadMs.value, store.overlayMotions.value] as const,
         ([, motions]) => this.motion.update(this.layers.value, motions),
       ),
     );
@@ -1060,6 +1091,56 @@ export class VePreview implements EditorPlayer {
     return this.canvas && this.canvasEl ? this.canvasEl : null;
   }
 
+  /**
+   * Lays a copy of the picture over it, as it is at this moment, for as long as the post plays out
+   * of sight ([EditorStore.heldAtMs]). Run on the microtask after the hold begins: the playhead has
+   * been moved by then, but nothing has been drawn at it, because a draw waits for an animation frame.
+   */
+  private holdPicture(): void {
+    this.holds++;
+    const picture = this.canvasEl;
+    const held = this.heldEl;
+    if (!picture || !held || !held.hidden) return;
+    held.width = Math.max(1, picture.width);
+    held.height = Math.max(1, picture.height);
+    const paint = held.getContext('2d');
+    if (paint) {
+      // Black under it, which is what a frame nothing has been drawn in yet shows - a preview still
+      // setting itself up when the hold began has nothing else to hold.
+      paint.fillStyle = '#000';
+      paint.fillRect(0, 0, held.width, held.height);
+      paint.drawImage(picture, 0, 0);
+    }
+    held.hidden = false;
+  }
+
+  /**
+   * Takes the copy away once the picture under it is back where the playhead is - the load or seek
+   * that brings it there landed and drawn - so what was in between is never seen. Given up on after
+   * a second and a half, so a seek that never lands cannot leave the copy over the editor.
+   */
+  private releasePicture(): void {
+    const held = this.heldEl;
+    if (!held || held.hidden) return;
+    const hold = this.holds;
+    const until = performance.now() + HELD_RELEASE_WAIT_MS;
+    const check = () => {
+      if (hold !== this.holds) return;
+      if (!(this.player?.settled() ?? true) && performance.now() < until) {
+        requestAnimationFrame(check);
+        return;
+      }
+      // Drawn at the playhead on the next frame, and shown on the one after.
+      this.canvas?.request();
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          if (hold === this.holds) held.hidden = true;
+        }),
+      );
+    };
+    requestAnimationFrame(check);
+  }
+
   /* ========================================================================================= */
   /* Selection handles                                                                         */
   /* ========================================================================================= */
@@ -1148,6 +1229,8 @@ export class VePreview implements EditorPlayer {
                 is drawn at is [measureStage]'s answer, not the post's.
               */}
               <canvas key="composite" class="pv__canvas" aria-hidden="true" ref={this.keepCanvas}></canvas>
+              {/* The picture as it was, over it while the post plays out of sight; see [holdPicture]. */}
+              <canvas key="held" class="pv__held" aria-hidden="true" ref={this.keepHeld}></canvas>
               {/* The Focus sheet's subjects, drawn over the picture and under every other piece of chrome. */}
               <canvas key="subjects" class="pv__subjects" aria-hidden="true" ref={this.keepSubjects}></canvas>
 

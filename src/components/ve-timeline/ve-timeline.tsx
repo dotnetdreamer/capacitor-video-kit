@@ -1496,7 +1496,10 @@ export class VeTimeline {
     // The store's playhead moved while nobody is scrolling: bring it under the centre line. This
     // reads `playheadMs`, which the render does not, so it cannot be a render hook - playback, undo
     // and a sheet that moves the playhead would all leave the content where it was.
+    // Not while the post plays out of sight behind the export screen ([EditorStore.heldAtMs]): the
+    // editor stands still there, and the timeline shows where it was left until the hold ends.
     this.stopFollowEffect = effect(() => {
+      if (store.heldAtMs.value !== null) return;
       const pps = store.pps.value;
       const playhead = store.playheadMs.value;
       const playing = store.playing.value;
@@ -1505,7 +1508,7 @@ export class VeTimeline {
     });
 
     this.stopPlayingEffect = effect(() => {
-      const playing = store.playing.value;
+      const playing = store.playing.value && store.heldAtMs.value === null;
       untracked(() => {
         if (!playing) {
           this.stopFollowLoop();
@@ -1725,8 +1728,9 @@ export class VeTimeline {
     // a phone the width measured just above is the `window.innerWidth` it started from, so not even
     // that changes. Left alone, the clock read 00:06 over lanes showing 00:00, and the next Cut or
     // take acted on a moment the screen was not showing.
+    // A scroller made while the editor is held (a sheet closed by Next) starts where the hold is.
     const store = this.ctx.store;
-    untracked(() => this.followPlayhead(store.pps.value, store.playheadMs.value, store.playing.value, this.contentWidth.value));
+    untracked(() => this.followPlayhead(store.pps.value, store.heldAtMs.value ?? store.playheadMs.value, store.playing.value && store.heldAtMs.value === null, this.contentWidth.value));
     return () => offs.forEach(off => off());
   }
 

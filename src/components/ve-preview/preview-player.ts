@@ -802,6 +802,15 @@ export class PreviewPlayer implements EditorPlayer {
   }
 
   /**
+   * Whether the picture is where the playhead is: no load or seek in flight and none waiting behind
+   * them. A view held over the picture while it moved elsewhere ([EditorStore.heldAtMs]) waits for
+   * this before it lets the picture show again, so nothing in between is ever seen.
+   */
+  settled(): boolean {
+    return !this.pendingLoad && !this.seekInFlight && this.queuedMs === null;
+  }
+
+  /**
    * The output instant the preview is showing, for everything that moves with time but is not the
    * base track's own picture - the zoom camera, in particular. Inside the base track it is the very
    * reading [baseShot] takes; in the tail past it, where there is no base shot, it is the tail's
@@ -1947,7 +1956,8 @@ export class PreviewPlayer implements EditorPlayer {
   private syncAudio(ms: number, playing: boolean, running = false): void {
     const manifest = this.store.manifest.value;
     const total = this.store.totalMs.value;
-    const live = playing && this.store.recordingFromMs.value === null;
+    // Held under a voiceover take, and while the post plays out of sight with nothing heard.
+    const live = playing && this.store.recordingFromMs.value === null && this.store.heldAtMs.value === null;
     this.ensureAudioLanes();
     // Under an audio effect layer's copy, the copy is what is heard: every other sound plays on
     // without one, so it is where the post is when the copy ends.
@@ -2558,7 +2568,7 @@ export class PreviewPlayer implements EditorPlayer {
    * a voiceover take, whose microphone the audio session belongs to until the take is over.
    */
   private startMixer(): void {
-    if (volumeIsWritable() || this.store.recordingFromMs.value !== null) return;
+    if (volumeIsWritable() || this.store.recordingFromMs.value !== null || this.store.heldAtMs.value !== null) return;
     const manifest = this.store.manifest.value;
     const sounds = [...(manifest.music ? [manifest.music] : []), ...(manifest.audioTracks ?? []).flatMap(track => track.clips)];
     const urls = [...sounds.map(sound => this.store.host.platform.fileUrl(sound.uri)), ...manifest.voiceovers.map(take => this.store.host.platform.fileUrl(take.uri))];

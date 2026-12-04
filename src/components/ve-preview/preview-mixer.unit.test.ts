@@ -775,6 +775,22 @@ describe('the preview on a WebView that ignores volume', () => {
     expect(r.session?.type).toBe('auto');
   });
 
+  it('plays the picture and nothing heard while the post plays out of sight behind a held editor', async () => {
+    const r = await rig(post({ music: MUSIC, voiceovers: [TAKE] }));
+    r.store.heldAtMs.value = 1200;
+    await playFrom(r, 3500);
+
+    // The picture runs: it is what the ring shows.
+    expect(r.decks[0].paused).toBe(false);
+    // And nothing is heard, as under a voiceover take: the clip silenced, the music and the take
+    // under the playhead held, no context made and the audio session left as it was.
+    expect(r.decks[0].muted).toBe(true);
+    expect(r.music.paused).toBe(true);
+    expect(r.voice.paused).toBe(true);
+    expect(FakeContext.made).toHaveLength(0);
+    expect(r.session?.type).toBe('auto');
+  });
+
   it("leaves a post alone whose music is another origin's", async () => {
     const r = await rig(post({ music: { ...MUSIC, uri: 'https://cdn.example.com/track.m4a' }, voiceovers: [TAKE] }));
     await playFrom(r, 3500);

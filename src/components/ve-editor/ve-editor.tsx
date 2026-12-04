@@ -1,5 +1,5 @@
 import { Component, Element, Event, type EventEmitter, Host, Listen, Prop, State } from '@stencil/core';
-import { computed, type ReadonlySignal } from '@preact/signals-core';
+import { computed, effect, type ReadonlySignal } from '@preact/signals-core';
 
 import { deferredEffect } from '../../bridge/deferred-effect';
 import type { EditorContext } from '../../bridge/editor-context';
@@ -26,6 +26,8 @@ import { isPictureSource } from '../../web-runtime/picture';
 import type { SheetDrag } from '../sheet.types';
 import { EditorConfirm, leaveQuestion, RENDER_UNAVAILABLE, renderFailed } from '../ve-alert/editor-confirm';
 import { EXPANDED_COLUMN, EXPANDED_SHEET, SheetDragger, type SheetSlot } from './sheet-drag';
+import { RingPicture } from './export-ring-picture';
+import { ExportShow } from './export-show';
 import { canExpand, formatClock, shellLayout } from './shell-layout';
 
 /**
@@ -182,9 +184,34 @@ export class VeEditor {
   private readonly keepPreview = (el?: HTMLElement) => {
     this.preview = el as HTMLVePreviewElement | undefined;
   };
-  /* Created with each export screen, so the still is painted once per render and never again. */
-  private readonly keepStill = (el?: HTMLElement) => {
-    if (el) void this.paintStill(el as HTMLCanvasElement);
+  /**
+   * The show on the export screen ([ExportShow]): made when the screen and its canvas are both in
+   * the page, ended when either goes, so it lives exactly as long as the screen does.
+   */
+  private show?: ExportShow;
+  private exportScreen?: HTMLElement;
+  private showCanvas?: HTMLCanvasElement;
+  /**
+   * Set once the screen has started to end, called off or done. From then on nothing calls it off:
+   * a cancel during the tick would throw away a finished video, and a second cancel would run the
+   * flight home twice.
+   */
+  private exportEnding = false;
+  /**
+   * The post playing in the export screen's ring, as the post it copies plays its video there: the
+   * preview itself, from the top and round again, with nothing heard - and the editor seen through
+   * the screen held where Next was tapped, as the post's stands still ([EditorStore.heldAtMs]).
+   * `from` is where the playhead was when Next was tapped, so the edit comes back as it was left.
+   * `late`: tapped while the preview was still setting itself up, so the tap's Play reached nothing.
+   */
+  private ringPlay: { readonly from: number; readonly stop: () => void; readonly late: boolean } | null = null;
+  private readonly keepExportScreen = (el?: HTMLElement) => {
+    this.exportScreen = el;
+    this.syncShow();
+  };
+  private readonly keepShowCanvas = (el?: HTMLElement) => {
+    this.showCanvas = el as HTMLCanvasElement | undefined;
+    this.syncShow();
   };
 
   /** The column every row sits in, which a sheet pulled up by its grabber is measured against. */
@@ -241,7 +268,8 @@ export class VeEditor {
     const host = resolveEditorHost(this.host);
     this.store = new EditorStore(host);
     const store = this.store;
-    this.clockNow = computed(() => formatClock(store.playheadMs.value));
+    // Where the editor is held while the post plays out of sight ([EditorStore.heldAtMs]).
+    this.clockNow = computed(() => formatClock(store.heldAtMs.value ?? store.playheadMs.value));
     this.media = new EditorMedia(this.store, host);
     this.bitmaps = new OverlayBitmaps(this.store, host, (uri, target) => this.media.photoMatteAt(uri, target));
     this.confirm = new EditorConfirm(host.platform);
@@ -367,12 +395,20 @@ export class VeEditor {
    */
   private moveFocusWithExport(): void {
     if (this.rendering === this.exportShown) return;
-    this.exportShown = this.rendering;
     const root = this.el.shadowRoot;
     if (this.rendering) {
-      root?.querySelector<HTMLElement>('.ve__export-still')?.focus({ preventScroll: true });
-    } else if (!root?.activeElement && !this.destroyed) {
-      root?.querySelector<HTMLElement>('.ve__round--next')?.focus({ preventScroll: true });
+      /*
+       * Not shown until it is in the page. A render that was already under way when Next was
+       * tapped finishes with `rendering` true and no screen in what it drew; counted as shown, the
+       * render that does draw the screen then skipped the focus and left it on the body.
+       */
+      const words = root?.querySelector<HTMLElement>('.ve__export-words');
+      if (!words) return;
+      this.exportShown = true;
+      words.focus({ preventScroll: true });
+    } else {
+      this.exportShown = false;
+      if (!root?.activeElement && !this.destroyed) root?.querySelector<HTMLElement>('.ve__round--next')?.focus({ preventScroll: true });
     }
   }
 
@@ -396,6 +432,9 @@ export class VeEditor {
     // A customer who leaves mid render leaves an encode running on the phone otherwise.
     this.renderAbort?.abort();
     this.renderAbort = null;
+    this.show?.destroy();
+    this.show = undefined;
+    this.stopRingPlay();
 
     /*
      * The voiceover sheet stops its own take when it goes, but that stop is a promise that outlives
@@ -509,6 +548,7 @@ export class VeEditor {
   private readonly onWindowResize = (): void => {
     const known = this.insetsByHeight.get(window.innerHeight);
     if (known) this.applyInsets(known);
+    this.show?.measure();
     void this.measureSystemBars();
     if (this.measureTimer) clearTimeout(this.measureTimer);
     this.measureTimer = setTimeout(() => void this.measureSystemBars(), INSET_SETTLE_MS);
@@ -537,6 +577,8 @@ export class VeEditor {
   private applyInsets({ top, bottom }: EditorInsets): void {
     this.el.style.setProperty('--ve-safe-top', `${Math.ceil(Math.max(0, top))}px`);
     this.el.style.setProperty('--ve-safe-bottom', `${Math.ceil(Math.max(0, bottom))}px`);
+    // The island is found from the safe area, so a measurement that lands mid show moves it.
+    this.show?.measure();
   }
 
   /* ========================================================================================= */
@@ -827,6 +869,8 @@ export class VeEditor {
 
     this.rendering = true;
     this.renderProgress = 0;
+    this.exportEnding = false;
+    this.playInRing();
     const abort = new AbortController();
     this.renderAbort = abort;
     /*
@@ -852,7 +896,9 @@ export class VeEditor {
         manifest,
         sources,
         onProgress: progress => {
-          if (!abandoned()) this.renderProgress = progress;
+          if (abandoned()) return;
+          this.renderProgress = progress;
+          this.show?.setProgress(progress);
         },
         signal: abort.signal,
         ...(maxBytes !== null ? { maxBytes } : {}),
@@ -863,11 +909,17 @@ export class VeEditor {
         raster: this.bitmaps.renderContext(manifest.output),
       });
       if (abandoned()) return;
-      this.finish({ sources, manifest, stitched });
+      // The ring floods and ticks, and holds a moment, before the host's next screen takes over.
+      this.exportEnding = true;
+      await this.show?.complete();
+      if (this.destroyed) return;
+      const handOver = this.show?.handOver();
+      this.finish({ sources, manifest, stitched, ...(handOver ? { handOver } : {}) });
     } catch (error) {
       if (abandoned()) return;
       debugWarn('[ve-editor] render failed', error);
       this.rendering = false;
+      this.stopRingPlay();
       await this.onRenderFailed(error);
     }
   }
@@ -885,29 +937,121 @@ export class VeEditor {
    * [next] for why the answer, whenever it comes, is ignored.
    */
   private cancelRender(): void {
-    if (!this.rendering) return;
+    if (!this.rendering || this.exportEnding) return;
+    this.exportEnding = true;
     this.renderAbort?.abort();
     this.renderAbort = null;
-    this.rendering = false;
+    const show = this.show;
+    if (!show) {
+      this.stopRingPlay();
+      this.rendering = false;
+      return;
+    }
+    // Still `rendering` until then: the editor stays out of reach under the screen as it lifts,
+    // and the post plays on in the ring as it folds.
+    void show.cancel().then(() => {
+      if (this.destroyed) return;
+      this.stopRingPlay();
+      this.rendering = false;
+    });
   }
 
   /**
-   * Copies the preview's picture into the export screen's own canvas.
+   * Plays the post for the ring: from the top, in silence, and round again whenever it reaches the
+   * end - the player starts over from the top when asked to play there. Called in the tap, because a
+   * WebView starts a video only from one. Less motion asked for, the ring keeps a still instead.
    *
-   * A copy rather than the preview itself, because the preview has to stay exactly where it is: it
-   * is the editor the customer comes back to if the render is called off or fails, and a `ve-*`
-   * element moved in the document stops repainting. `drawImage` rather than a data URL, because a
-   * canvas drawn from a clip on another origin refuses to be read back and draws perfectly well.
-   *
-   * No picture - a post with no video on it, or a preview that has not drawn yet - leaves the
-   * canvas empty, and the tile behind it is what shows.
+   * Tapped before the preview has set itself up, there is no player yet for the tap to start: it is
+   * started once the preview has a picture to give the ring, which it has from the moment it has a
+   * player ([pictureForRing]).
    */
-  private async paintStill(into: HTMLCanvasElement): Promise<void> {
-    const picture = await this.preview?.picture().catch(() => null);
-    if (!picture || !into.isConnected || !(picture.width > 0) || !(picture.height > 0)) return;
-    into.width = picture.width;
-    into.height = picture.height;
-    into.getContext('2d')?.drawImage(picture, 0, 0);
+  private playInRing(): void {
+    if (this.ringPlay || reducedMotion()) return;
+    const store = this.store;
+    const from = store.playheadMs.value;
+    store.heldAtMs.value = from;
+    store.seek(0);
+    store.play();
+    const stop = effect(() => {
+      if (store.playing.value || !this.ringPlay) return;
+      // Stopped at the end, not paused part way (a clip still loading pauses it too).
+      if (store.playheadMs.peek() < store.totalMs.peek() - 250) return;
+      queueMicrotask(() => {
+        if (this.ringPlay && !store.playing.peek()) store.play();
+      });
+    });
+    this.ringPlay = { from, stop, late: !store.hasPlayer };
+  }
+
+  /**
+   * Stops the ring's playing and puts the playhead back where the customer left it, and only then
+   * lets the editor go: it shows that moment already, so nothing moves as the hold ends.
+   */
+  private stopRingPlay(): void {
+    const ring = this.ringPlay;
+    if (!ring) return;
+    this.ringPlay = null;
+    ring.stop();
+    this.store.pause();
+    if (!this.destroyed) this.store.seek(ring.from);
+    this.store.heldAtMs.value = null;
+  }
+
+  /** Starts the show once the screen and its canvas are both in the page, and ends it with them. */
+  private syncShow(): void {
+    if (!this.exportScreen || !this.showCanvas) {
+      this.show?.destroy();
+      this.show = undefined;
+      return;
+    }
+    if (this.show) return;
+    const show = new ExportShow(
+      { screen: this.exportScreen, canvas: this.showCanvas },
+      { title: EXPORT_TITLE, hint: EXPORT_HINT },
+      { reducedMotion: reducedMotion() },
+    );
+    this.show = show;
+    show.setProgress(this.renderProgress);
+    show.start();
+    void this.pictureForRing(show);
+  }
+
+  /**
+   * The picture for the show's ring: the preview's own canvas with the post's layers put back on it
+   * ([RingPicture]). While the post plays for the ring ([playInRing]) it is drawn again on every
+   * frame, so the ring shows the post moving with everything on it. Otherwise a still, drawn once.
+   *
+   * Drawn from rather than moved, because the preview has to stay exactly where it is: it is the
+   * editor the customer comes back to if the render is called off or fails, and a `ve-*` element
+   * moved in the document stops repainting. `drawImage` rather than a data URL, because a canvas
+   * drawn from a clip on another origin refuses to be read back and draws perfectly well.
+   *
+   * A preview still setting itself up when Next was tapped has no picture yet: it is waited for, a
+   * frame at a time, for as long as the ring takes to open. None by then - no preview at all - leaves
+   * the ring dark.
+   */
+  private async pictureForRing(show: ExportShow): Promise<void> {
+    const until = performance.now() + RING_PICTURE_WAIT_MS;
+    let picture = await this.preview?.picture().catch(() => null);
+    while (!picture && this.show === show && performance.now() < until) {
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      picture = await this.preview?.picture().catch(() => null);
+    }
+    if (!picture || this.show !== show || !(picture.width > 0) || !(picture.height > 0)) return;
+    // The preview's picture with the post's text, stickers, photos and effects put back on it.
+    const post = new RingPicture(this.store, picture);
+    const ring = this.ringPlay;
+    if (ring) {
+      // Drawn again on every frame the ring shows it, at the moment the post has got to.
+      show.setPicture(post.canvas, null, () => post.draw(this.store.playheadMs.peek()));
+      if (ring.late && !this.store.playing.peek()) this.store.play();
+      return;
+    }
+    // Once, as it was left, with every layer decoded first.
+    await post.ready();
+    if (this.show !== show) return;
+    post.draw(this.store.playheadMs.peek());
+    show.setPicture(post.canvas, { width: post.canvas.width, height: post.canvas.height });
   }
 
   private async onRenderFailed(error: unknown): Promise<void> {
@@ -926,6 +1070,7 @@ export class VeEditor {
   }
 
   private finish(result: VideoEditorResult): void {
+    this.stopRingPlay();
     this.rendering = false;
     this.release(result.sources);
     this.veDone.emit(result);
@@ -1098,7 +1243,8 @@ export class VeEditor {
 
   private renderTransport(ctx: EditorContext, fullscreen: boolean) {
     const store = ctx.store;
-    const playing = store.playing.value;
+    // Still Play while the post plays out of sight for the export screen: the editor is held.
+    const playing = store.playing.value && store.heldAtMs.value === null;
     return (
       <div class="ve__transport" key="transport">
         {/* The playhead is read nowhere in this component's render, only through [clockNow], so
@@ -1229,42 +1375,51 @@ export class VeEditor {
    */
   private renderExport() {
     const percent = Math.round(Math.min(1, Math.max(0, this.renderProgress)) * 100);
-    const output = this.store.output.value;
     return (
-      <div class="ve__export" key="export">
-        <div class="ve__export-bar">
-          <button type="button" class="ve__export-back" aria-label="Cancel" onClick={this.onCancelRender}>
-            <ve-icon name="arrow-back" />
-          </button>
-        </div>
+      <div class="ve__export" key="export" ref={this.keepExportScreen}>
+        <canvas class="ve__export-show" aria-hidden="true" ref={this.keepShowCanvas}></canvas>
 
         {/*
-          The progress bar for assistive technology, with the figure as its value; the figure
-          painted on the still is the same number for the eye, so it is hidden from the reader.
-          Sized from the POST's two numbers, so a landscape post is a landscape still.
+          The show draws the words and the figure; this is the same progress for a screen reader,
+          over the place it is drawn, with the hint as its description.
         */}
         <div
-          class="ve__export-still"
+          class="ve__export-words"
           tabindex="-1"
           role="progressbar"
-          aria-label="Preparing your video"
+          aria-label={EXPORT_TITLE}
+          aria-describedby="ve-export-hint"
           aria-valuemin="0"
           aria-valuemax="100"
           aria-valuenow={String(percent)}
-          style={{ '--ve-export-w-px': String(output.width), '--ve-export-h-px': String(output.height) }}
         >
-          <canvas class="ve__export-picture" aria-hidden="true" ref={this.keepStill}></canvas>
-          <span class="ve__export-wash" aria-hidden="true" style={{ transform: `scaleX(${(100 - percent) / 100})` }}></span>
-          <span class="ve__export-pct" aria-hidden="true">
-            {percent}%
-          </span>
+          <p id="ve-export-hint" class="ve__export-hint">
+            {EXPORT_HINT}
+          </p>
         </div>
 
-        <p class="ve__export-hint">Stay on this screen until your video is ready</p>
+        <button type="button" class="ve__export-cancel" onClick={this.onCancelRender}>
+          Cancel
+        </button>
       </div>
     );
   }
 }
+
+/**
+ * How long the export screen waits for a preview still setting itself up to have a picture for its
+ * ring: about as long as the ring takes to open.
+ */
+const RING_PICTURE_WAIT_MS = 2500;
+
+/** Whether the customer has asked for less motion: the export screen then plays nothing in its ring. */
+function reducedMotion(): boolean {
+  return typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+/** The export screen's words: drawn by its show, and read out from its progress bar. */
+const EXPORT_TITLE = 'Exporting video...';
+const EXPORT_HINT = 'Stay on this screen until your video is ready';
 
 /**
  * What the keystroke was actually aimed at.

@@ -64,10 +64,11 @@ export function posterFor(store: EditorStore, source: EditorSource, sourceMs: nu
   return source.thumbnailUrl ? store.host.platform.fileUrl(source.thumbnailUrl) : null;
 }
 
-/** Whether the post is silencing its clips' own sound: turned off outright, or a take being
-    recorded, when the phone's speaker would be recorded along with the customer's voice. */
+/** Whether the post is silencing its clips' own sound: turned off outright, a take being
+    recorded, when the phone's speaker would be recorded along with the customer's voice, or the
+    post playing out of sight behind a held editor, where nothing is heard ([EditorStore.heldAtMs]). */
 export function clipsSilenced(store: EditorStore): boolean {
-  return store.manifest.value.originalMuted || store.recordingFromMs.value !== null;
+  return store.manifest.value.originalMuted || store.recordingFromMs.value !== null || store.heldAtMs.value !== null;
 }
 
 /**
