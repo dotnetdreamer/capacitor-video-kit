@@ -15,7 +15,12 @@ Then open the URL it prints. `PORT=5174 npm run example` if 5173 is taken.
 | `index.html` | the import map, which is what resolves a bare specifier when there is no bundler, and the page's own three elements |
 | `example.js` | the whole integration: an asset base, the fonts, one define, one element, two listeners |
 | `example.css` | the page around the editor, which styles nothing inside it |
-| `serve.mjs` | a static server with no dependencies, serving this directory, `node_modules/` and the package's assets at `/video-editor/assets/` |
+| `serve.mjs` | a static server with no dependencies, serving this directory, `node_modules/`, the package's assets at `/video-editor/assets/` and MediaPipe's files and the kit's models at `/labeling/` |
+
+Add a clip of your own with the + on the timeline to try what needs people in the footage. With
+`/labeling/` served, a sticker dragged onto somebody's face follows that face
+([docs/editor.md](../../docs/editor.md#layers-that-follow-something-in-the-footage)), and Focus finds the
+people to keep sharp.
 
 There is no `host` object anywhere in it. The editor falls back to the browser: the pickers are file
 inputs, the durations come from a throwaway `<video>`, the filmstrip is cut with a canvas, and Next

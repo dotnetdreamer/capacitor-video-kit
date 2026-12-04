@@ -25,6 +25,11 @@ export * from './subject-track';
 export * from './cutout';
 export * from './cutout-pixels';
 export * from './matte-track';
+export * from './subject-run';
+export * from './overlay-track';
+export * from './track-motion';
+export * from './object-tracker';
+export * from './face-follow';
 
 /**
  * The scenes `labelMedia`'s labels are read into, and the reader itself. Not the editor's, but pure
@@ -67,6 +72,7 @@ export type {
   ComposeCutoutOutline,
   ComposeFocus,
   ComposeFocusSubject,
+  ComposeMatte,
   FindMatteResult,
   MatteEngine,
   MatteStage,

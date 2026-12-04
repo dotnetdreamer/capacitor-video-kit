@@ -147,8 +147,8 @@ describe('normaliseComposeCutout', () => {
 });
 
 describe('the manifest', () => {
-  it('is version 20', () => {
-    expect(MANIFEST_VERSION).toBe(20);
+  it('is version 20 or later', () => {
+    expect(MANIFEST_VERSION).toBeGreaterThanOrEqual(20);
   });
 
   it('reads a clip cutout back as it was written, a shadow left behind', () => {

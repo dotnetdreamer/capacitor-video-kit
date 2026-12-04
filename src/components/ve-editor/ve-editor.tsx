@@ -277,6 +277,8 @@ export class VeEditor {
     this.sheetDrag = new SheetDragger(this.store, this.openSheetSlot);
 
     this.unregisterBack = host.platform.registerBackHandler(this.onBack);
+    // Asked now, so the tools that need the export to draw something new are there when their sheets first open.
+    store.loadRenderFeatures();
 
     /*
      * Fired here so that an editor dropped into a page works with no setup at all, and routed
@@ -1338,6 +1340,8 @@ export class VeEditor {
         return <ve-slip-sheet key="slip" class="ve__sheet" ctx={ctx} />;
       case 'cutout':
         return <ve-cutout-sheet key="cutout" class="ve__sheet" ctx={ctx} />;
+      case 'track':
+        return <ve-track-sheet key="track" class="ve__sheet" ctx={ctx} />;
       default:
         return <ve-toolbar key="toolbar" class="ve__toolbar" ctx={ctx} />;
     }

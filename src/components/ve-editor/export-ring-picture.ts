@@ -1,4 +1,4 @@
-import { compileOverlayMotion, isNeutralMotion, overlayMotionAt, overlayWireWindow, type ComposeOverlayMotion, type EditOverlay } from '../../editor';
+import { compileLayerMotion, isNeutralMotion, overlayMotionAt, overlayWireWindow, type ComposeOverlayMotion, type EditOverlay } from '../../editor';
 import type { EditorStore } from '../../state/editor-store';
 import type { OverlayBitmap } from '../../state/editor.types';
 
@@ -10,7 +10,12 @@ import type { OverlayBitmap } from '../../state/editor.types';
  * elements of their own laid over it - and they stand still while the post plays out of sight
  * ([EditorStore.heldAtMs]) - so here they are put back the way the render puts them: the bitmaps the
  * preview shows ([EditorStore.bitmaps]), which are the ones the render places, at the numbers
- * [toComposeSpec] sends, drawn as the web render's `Painter.paintOverlay` draws them.
+ * [toComposeSpec] sends, drawn as the web render's `Painter.paintOverlay` draws them - a layer that
+ * follows somebody following them, by the same [compileLayerMotion].
+ *
+ * Two things the render does are left to the render, at the ring's size: a layer put behind the people
+ * in the picture is drawn over them here, as there is no matte to put it behind, and a layer on a flat
+ * surface is drawn upright where its motion has it, not in its perspective.
  */
 export class RingPicture {
   /** What the ring draws: the size of the preview's picture, so a layer's fractions land as they do there. */
@@ -70,7 +75,7 @@ export class RingPicture {
   private drawLayer(ctx: CanvasRenderingContext2D, overlay: EditOverlay, bitmap: OverlayBitmap, image: HTMLImageElement, window: { startMs: number; endMs: number }, ms: number): void {
     let motion = this.motions.get(overlay);
     if (motion === undefined) {
-      motion = compileOverlayMotion(window, overlay.animation, overlay.kind);
+      motion = compileLayerMotion(overlay, this.store.trackScene.peek(), window);
       this.motions.set(overlay, motion);
     }
     const sample = overlayMotionAt(motion, ms);

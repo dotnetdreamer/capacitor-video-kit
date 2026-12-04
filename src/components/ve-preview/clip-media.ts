@@ -2,6 +2,7 @@ import { PICTURE_SOURCE_MS } from '../../editor';
 import { debugWarn } from '../../host/debug';
 import type { LayerSource } from '../../video-composer/web/painter';
 import type { DecodedPicture } from '../../web-runtime/picture';
+import { SEEK_EPSILON_S } from './preview-media';
 import { PreviewPictures, type PictureHold } from './preview-pictures';
 
 /**
@@ -59,6 +60,75 @@ const HAVE_ENOUGH_DATA = 4;
 
 /** How often a running picture says `timeupdate`, which is what a `<video>` does about as often. */
 const TIMEUPDATE_MS = 250;
+
+/**
+ * How long a paused element is given, once a seek has landed, to say the frame it was sent to is out
+ * before it is sent there again ([ClipMedia.owe]). On the iOS 26.5 simulator the frame of a seek that
+ * was going to be shown was out 15 to 30 ms after the seek was made.
+ */
+const SHOWN_WAIT_MS = 250;
+
+/** How long a seek is given to say it has landed before the same wait starts without it. */
+const SEEK_LANDS_MS = 1000;
+
+/** How many times a paused element is taken a frame off and back to where its clock already is, at the most. */
+const SHOWN_ASKS = 3;
+
+/** How far off it is taken on the way: about a frame of ordinary footage, so the picture all but stands still. */
+const SHOWN_NUDGE_S = 0.04;
+
+/**
+ * How long before the moment an element was sent to the frame it says it has shown may have begun, and
+ * still be the frame of that moment: as long as a frame of slow footage lasts, since a seek shows the
+ * frame that is on at that moment and that frame began before it.
+ */
+const SHOWN_BEHIND_S = 0.15;
+
+/** How far a clock may round a moment and still mean it. */
+const SHOWN_ROUND_S = 0.001;
+
+/**
+ * Whether the frame an element says it has shown, which began at moment `at` of its footage, is the frame
+ * of `seconds`, where it was sent. `first` is the first moment the element has footage for, and `from`
+ * where it was taken on the way, for one that has just been taken a frame off and brought back
+ * ([ClipMedia.owe]).
+ *
+ * A frame that is on at a moment began at or before it, and no frame that began after it is that moment's
+ * frame - not by a few milliseconds either. One that began just after can still be on its way out from
+ * where the element was a moment ago: the frame after the one asked for, where the element was sent back
+ * a frame, and above all the frame it was taken off to and brought back from, which is the neighbour of
+ * the one owed. Taken for the answer, each left the screen a frame out and the element not asked again -
+ * the last of them 16 ms into footage of 30 frames a second, where the frame owed begins at nought and
+ * the one a frame further on at 33 ms, inside the 20 ms a frame used to be allowed to be early by. Chromium
+ * says of every paused seek the moment its frame BEGAN (1200 ms for a seek to 1233, nought for one to 16),
+ * so nothing is given up by holding a frame to it but the rounding of a clock.
+ *
+ * The one frame that begins after the moment asked for and is still its frame is the first the footage
+ * has, asked for from before it: nothing begins sooner. It is known by beginning WHERE the footage does,
+ * and not by beginning no later than that. `first` is where the first stretch the element has loaded
+ * begins, which is where its footage begins only at the start of the file: so only where that is a little
+ * after nought. Further in, it is a stretch loaded for a seek into the middle, or what is left once the
+ * start has been let go of, and the frames before it are there all the same. Taken for the footage's
+ * first moment wherever it lay just past the moment asked for, it let through any frame that began
+ * between the two - the neighbour of the frame owed, at 1233 ms with the stretch beginning at 1250, and at
+ * 16 ms with it beginning at 50, the very frame the rule above keeps out.
+ *
+ * Taken back instead of further on, as it is at the end of the footage, the frame it was taken to began
+ * by then, and the one owed after it wherever the two are not one frame.
+ */
+function isFrameOf(at: number, seconds: number, first: number, from: number | undefined): boolean {
+  if (at > seconds + SHOWN_ROUND_S) {
+    // Began after the moment asked for: its frame only as the first the footage has.
+    if (!(first > seconds && first <= SHOWN_BEHIND_S && Math.abs(at - first) <= SHOWN_ROUND_S)) return false;
+  } else if (at < seconds - SHOWN_BEHIND_S) return false;
+  return from === undefined || from > seconds || at > from + SHOWN_ROUND_S;
+}
+
+/**
+ * How lately the compositor has to have drawn from a slot for the slot to count as on screen. A paused
+ * preview draws when something changes and not on a clock, so this is a good deal longer than a frame.
+ */
+const ON_SCREEN_MS = 1000;
 
 /**
  * A picture that plays like a clip: a still frame and a clock.
@@ -293,6 +363,40 @@ export class ClipMedia extends EventTarget {
   private picture = false;
   private readonly unlisten: Array<() => void> = [];
 
+  /**
+   * The frame the element's last seek is still owed, and how to stop waiting for it; see [owe]. `late` is
+   * the asking that was put off because nobody was drawing from the slot, kept for when somebody does.
+   */
+  private owed: { off: () => void; late?: () => void; drawn?: boolean } | null = null;
+
+  /** Where the element was sent that it is still owed the frame of, while it is ([owed]): what a seek made meanwhile is told. */
+  private owedAt: number | null = null;
+
+  /**
+   * Where it was sent before that, each time it was sent on while the frame of the place before had still
+   * not come. Any of those frames may yet come out, late, and not only the last of them ([owe]). Emptied
+   * with [owedAt]: when a frame is taken for the one owed, which says everything before it is done with,
+   * and when the wait is given up.
+   */
+  private owedBefore: readonly number[] = [];
+
+  /**
+   * Set while the element is a frame off where it was sent, on its way there and back ([owe]): `seconds`
+   * where it was sent, which is where it is SAID to be meanwhile; `to` where it has been taken; `asked` how
+   * many times that makes; `before` where it had been sent earlier and never shown the frame of
+   * ([owedBefore]). Null the rest of the time, when the element is where it reads.
+   *
+   * Nobody outside is to see the frame off. The player asks where an element is before it sends it
+   * anywhere, and sends it nowhere that it already is. Told the frame off, it took a scrub to that very
+   * place for done - and the way back then took the element, and the picture, to where the older seek had
+   * sent it, under a playhead that had moved on. So the place read is the place it was sent
+   * ([currentTime]), and anything that sends it anywhere meanwhile calls the way back off and is obeyed.
+   */
+  private away: { seconds: number; to: number; asked: number; before: readonly number[] } | null = null;
+
+  /** When the compositor last drew from this slot; see [shown]. */
+  private drawnAt = Number.NEGATIVE_INFINITY;
+
   /** `pictures` is the preview's, shared by every slot; see [StillPicture]. */
   constructor(
     readonly element: HTMLVideoElement,
@@ -322,6 +426,7 @@ export class ClipMedia extends EventTarget {
   showPicture(picture: boolean): void {
     if (picture === this.picture) return;
     this.picture = picture;
+    this.forgive();
     if (picture) {
       this.element.pause();
       this.element.removeAttribute('src');
@@ -336,21 +441,46 @@ export class ClipMedia extends EventTarget {
     return this.picture ? this.still.bitmap : this.element;
   }
 
+  /**
+   * [drawable], as the compositor takes it to draw a frame: which says the slot is on screen. A frame its
+   * last seek is still owed, and that nobody was there to ask for when the wait ran out, is asked for now
+   * ([owe]) - a turn later, so that nothing moves the element in the middle of the draw.
+   */
+  shown(): LayerSource | null {
+    this.drawnAt = performance.now();
+    const owed = this.owed;
+    if (owed) {
+      // Drawn from since the seek was made: on screen for this seek, however long the asking takes to come.
+      owed.drawn = true;
+      const late = owed.late;
+      if (late) {
+        delete owed.late;
+        setTimeout(late, 0);
+      }
+    }
+    return this.drawable;
+  }
+
   get src(): string {
     return this.picture ? this.still.src : this.element.src;
   }
 
   set src(url: string) {
+    this.forgive();
     if (this.picture) this.still.src = url;
     else this.element.src = url;
   }
 
   load(): void {
+    this.forgive();
     if (this.picture) this.still.load();
     else this.element.load();
   }
 
   play(): Promise<void> {
+    // Playing, an element shows its frames as they come: none is owed. One that was a frame off on its way
+    // back is put back first, since where it was sent is where it is to play from.
+    this.putBack();
     return this.picture ? this.still.play() : this.element.play();
   }
 
@@ -359,12 +489,202 @@ export class ClipMedia extends EventTarget {
     else this.element.pause();
   }
 
+  /** Where it is, as far as anybody outside is concerned: where it was sent, while it is a frame off that on its way back ([away]). */
   get currentTime(): number {
-    return this.live.currentTime;
+    return !this.picture && this.away ? this.away.seconds : this.live.currentTime;
   }
 
   set currentTime(seconds: number) {
+    const away = this.picture ? null : this.away;
+    if (away) {
+      // Sent somewhere while it is a frame off: the newer word is the one kept. The way back is called off
+      // and the element sent where it is now asked to be - even where that is where it happens to stand,
+      // which it does only as a step on the way back. Asked to be where it was already said to be, that IS
+      // the way back, made now, and counted as one.
+      this.forgive();
+      this.element.currentTime = seconds;
+      if (Math.abs(away.seconds - seconds) > SEEK_EPSILON_S) this.owe(seconds, 0, undefined, [...away.before, away.seconds]);
+      else this.owe(seconds, away.asked + 1, away.to, away.before);
+      return;
+    }
+    const was = this.live.currentTime;
+    // The frames of where it was sent before, where they have still not come: any may yet, after this.
+    const pending = this.picture || this.owedAt === null ? [] : [...this.owedBefore, this.owedAt];
     this.live.currentTime = seconds;
+    // A write that leaves the clock where it is has no new frame to show, and none is waited for: the
+    // player makes such writes on purpose, and each would be asked again for a frame that cannot come.
+    // Whatever the write before it is still owed, it still is.
+    if (!this.picture && Math.abs(was - seconds) > SEEK_EPSILON_S) this.owe(seconds, 0, undefined, pending);
+  }
+
+  /**
+   * The frame a seek of the element is owed, waited for, and asked for again where it does not come.
+   *
+   * A paused element sent somewhere says `seeked` and reads the new time, and that is all the preview
+   * had to go on. On WebKit it is not the whole of it: now and then the clock moves and the picture does
+   * not. The element goes on showing the frame it was paused on, to the screen and to `drawImage` alike,
+   * for as long as it is left alone. Measured on the iOS 26.5 simulator, with the editor's own player: of
+   * eight paused seeks one was left like that, and it was exactly the one after which the element's
+   * frame callback never came; after the other seven it came within 15 to 30 ms. It was found in the
+   * packaged app, where a track that had just landed played back once and went back to the frame it was
+   * drawn on: the playhead said 00:00, the sticker and the track's box were drawn where the face is at
+   * 00:00, and the picture under them was the last frame played - the next shot.
+   *
+   * So the frame callback is the element's word that the frame is out, and a paused seek is not over
+   * until it has come - for THAT frame: the callback says which moment of the footage it showed, and in
+   * the packaged app the one that came 15 ms after a seek back to the start was the frame two and a half
+   * seconds in, the last one played, still on its way out. Taken for the answer, it left the screen on
+   * that frame for good; one of somewhere else is waited past. Where it comes only after `seeked`,
+   * whoever draws on `seeked` has drawn the frame before it, and is told once more. Where it has not
+   * come [SHOWN_WAIT_MS] after the seek landed, the element is taken a frame off and back, [SHOWN_ASKS]
+   * times at the most: what a scrub does, which is what put the picture right by hand - in the packaged
+   * app, and six times in six with the editor's own player before any of this was here. Writing the SAME
+   * time again is not enough: an element left stale stayed stale through five such writes, which WebKit
+   * can answer without putting a frame out at all. Nothing is asked of an element that is playing, that
+   * has since been moved, that is on a page nobody can see (no frame comes out of one), or that has no
+   * frame callback to ask: those draw as they always did. And nothing is asked of a slot the compositor
+   * is not drawing from ([shown]) until it does: a layer made ready ahead of its window is paused on its
+   * opening frame with nobody looking, an element nobody looks at need not say a frame is out (desktop
+   * WebKit's does not), and taking it off its frame would be the seek its start is spared.
+   *
+   * In Safari, asking for the callback as the seek is made is most of the cure by itself, as it is for
+   * a source's first frame ([PreviewCanvas.followStart]): without it a seek made half a second after a
+   * pause was left stale three times in three, and with it one paused seek in sixty had to be taken off
+   * and back. The packaged app needs the rest more often. With a callback of any frame taken for the
+   * answer, its screen was left on the frame last played after four play-backs of nine. And in the three
+   * play-backs whose frames were written down as they came, the frame gone back to did not come out by
+   * itself: in one it had not come twenty seconds on, and in two it came 14 and 19 ms after the element
+   * had been taken off and put back.
+   *
+   * Two things the way off and back must never do, and did. It must not outlast a newer seek: while the
+   * element is off, it is said to be where it was sent, and whatever sends it anywhere calls the way back
+   * off ([away]). And the frame it was taken off to must not be taken for the frame owed once it is back:
+   * `from` is where it was taken, and which frame is the one owed is told by it ([isFrameOf]).
+   */
+  private owe(seconds: number, asked: number, from?: number, before: readonly number[] = []): void {
+    this.forgive();
+    const element = this.element as HTMLVideoElement & FrameAware;
+    if (typeof element.requestVideoFrameCallback !== 'function' || !element.currentSrc) return;
+    this.owedAt = seconds;
+    this.owedBefore = before;
+    // Sent further on while the frame of where it was sent before had still not come: that frame can
+    // come out now, late, and it began by where the element was - so by here too, and inside what a
+    // frame of here is held to. It is the frame of here only where no other begins in between, which
+    // nothing says. So one that began by the earlier place is not taken on this first asking; the frame
+    // that is, or the way off and back, answers instead. In Safari on the iOS 26.5 simulator, a scrub
+    // 40 ms on, made while the frame of nought was still owed, was answered by the frame of nought 20 ms
+    // later, and the frame that begins at 33 ms never came.
+    //
+    // By ANY earlier place, not the last alone. Sent to one second, back to half a second and on to a
+    // little past one, with no frame out all the while, the frame of one second is the late one, and it
+    // began after the place before this - which was all that was remembered - and inside what a frame of
+    // here is held to. So every place whose frame has not come is carried along, through the way off and
+    // back as well, until a frame is taken for the one owed.
+    let stale: number | undefined;
+    if (from === undefined) {
+      // The latest of them this place is further on than: what began by that one began by the others too.
+      for (const place of before) if (seconds > place + SEEK_EPSILON_S && (stale === undefined || place > stale)) stale = place;
+    }
+    let landed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ask = (): void => {
+      if (this.owed !== owed) return;
+      // Nobody is drawing from it: asked when somebody does, and the frame is still waited for meanwhile.
+      // One that has been drawn from since this seek was made is on screen, whenever that was: a paused
+      // preview draws once as the seek lands and not again, and a page that is busy runs this late. Held
+      // to how lately it was drawn, a wait that ran three quarters of a second late found a slot nobody had
+      // drawn from "lately", put the asking off until the next draw - and no draw came, with the picture
+      // left on the frame last played.
+      if (!owed.drawn && performance.now() - this.drawnAt > ON_SCREEN_MS) {
+        owed.late = ask;
+        return;
+      }
+      this.forgive();
+      const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      if (asked >= SHOWN_ASKS || this.picture || !element.paused || hidden) return;
+      if (Math.abs(element.currentTime - seconds) > SEEK_EPSILON_S) return;
+      // A frame off - back from the end, where there is no frame further on - and back once that has landed.
+      const end = element.duration > 0 ? element.duration : Infinity;
+      const to = Math.max(0, seconds + SHOWN_NUDGE_S < end ? seconds + SHOWN_NUDGE_S : seconds - SHOWN_NUDGE_S);
+      // Footage too short to have a frame off in either direction.
+      if (Math.abs(to - seconds) <= SEEK_EPSILON_S) return;
+      let wait: ReturnType<typeof setTimeout> | undefined;
+      const back = (): void => {
+        if (this.owed !== trip) return;
+        this.forgive();
+        if (this.picture || !element.paused) return;
+        element.currentTime = seconds;
+        this.owe(seconds, asked + 1, to, before);
+      };
+      const trip = {
+        off: (): void => {
+          clearTimeout(wait);
+          element.removeEventListener('seeked', back);
+        },
+      };
+      element.addEventListener('seeked', back);
+      wait = setTimeout(back, SEEK_LANDS_MS);
+      this.owed = trip;
+      // Said to be where it was sent for as long as it is off it ([away]).
+      this.away = { seconds, to, asked, before };
+      element.currentTime = to;
+    };
+    const onLanded = (): void => {
+      if (landed) return;
+      landed = true;
+      clearTimeout(timer);
+      timer = setTimeout(ask, SHOWN_WAIT_MS);
+    };
+    let frame = 0;
+    const watch = (): void => {
+      frame = element.requestVideoFrameCallback!((_now, shown) => {
+        if (this.owed !== owed) return;
+        // A frame, but of somewhere else: the last one it played, still on its way out as the seek was
+        // made. Taken for the answer, that is the picture the screen was left on. The one owed is still owed.
+        const at = shown?.mediaTime;
+        if (
+          typeof at === 'number' &&
+          (!isFrameOf(at, seconds, element.buffered?.length ? element.buffered.start(0) : 0, from) || (stale !== undefined && at <= stale + SHOWN_ROUND_S))
+        ) {
+          watch();
+          return;
+        }
+        this.forgive();
+        // Out only after the seek said it had landed: what was drawn on `seeked` was the frame before it.
+        if (landed) this.dispatchEvent(new Event('seeked'));
+      });
+    };
+    watch();
+    element.addEventListener('seeked', onLanded);
+    timer = setTimeout(onLanded, SEEK_LANDS_MS);
+    const owed: { off: () => void; late?: () => void; drawn?: boolean } = {
+      off: (): void => {
+        clearTimeout(timer);
+        element.removeEventListener('seeked', onLanded);
+        element.cancelVideoFrameCallback?.(frame);
+      },
+    };
+    this.owed = owed;
+  }
+
+  /**
+   * Stops waiting for the frame a seek was owed: another seek, a play or another source has overtaken it.
+   * An element that was a frame off on its way back is left where it stands - whoever overtook it says
+   * where it goes next, or [putBack] is what was wanted.
+   */
+  private forgive(): void {
+    this.owed?.off();
+    this.owed = null;
+    this.owedAt = null;
+    this.owedBefore = [];
+    this.away = null;
+  }
+
+  /** [forgive], for what goes on using the element where it is said to be: one that was a frame off is put back there first. */
+  private putBack(): void {
+    const away = this.picture ? null : this.away;
+    this.forgive();
+    if (away) this.element.currentTime = away.seconds;
   }
 
   get playbackRate(): number {
@@ -439,12 +759,14 @@ export class ClipMedia extends EventTarget {
 
   /** Removing `src` strips BOTH, which is how a slot is emptied on the way out. */
   removeAttribute(name: string): void {
+    if (name === 'src') this.forgive();
     this.element.removeAttribute(name);
     this.still.removeAttribute(name);
   }
 
   /** Stops forwarding and lets the picture go. The element is the component's, and stays. */
   dispose(): void {
+    this.putBack();
     for (const off of this.unlisten) off();
     this.unlisten.length = 0;
     this.still.clear();
@@ -465,4 +787,10 @@ export class ClipMedia extends EventTarget {
 
 interface PitchAware {
   preservesPitch?: boolean;
+}
+
+/** The element's own word that a frame has been shown, and of which moment of its footage, where it has one. */
+interface FrameAware {
+  requestVideoFrameCallback?: (done: (now: number, shown?: { mediaTime?: number }) => void) => number;
+  cancelVideoFrameCallback?: (id: number) => void;
 }

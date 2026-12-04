@@ -31,6 +31,7 @@ describe('PANEL_LAYOUT', () => {
         'quality',
         'slip',
         'speed',
+        'track',
         'transition',
         'voiceover',
         'volume',

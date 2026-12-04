@@ -1,4 +1,6 @@
 import type { EditManifest, FindMatteResult, FindSubjectsResult, MatteStage, MatteTarget, RasterContext } from '../editor';
+import type { FaceFinder } from '../editor/face-follow';
+import type { RenderFeature } from '../video-composer/definitions';
 
 /**
  * Everything the editor needs from the application that hosts it.
@@ -278,6 +280,21 @@ export interface EditorMediaHost {
    * and so does the browser default, from the files a host serves for MediaPipe (`docs/media.md`).
    */
   findSubjects?(source: EditorSource, onProgress: (progress: number) => void): Promise<FindSubjectsResult | null>;
+
+  /**
+   * The page's face finder, loaded: what makes a sticker let go on somebody's face follow that face, and a
+   * box the Track tool is put on a face follow it as a face rather than as a patch of pixels
+   * (`face-follow.ts`). It runs in the page on every platform, because tracking does.
+   *
+   * Resolves null where there is nothing to find faces with - MediaPipe's files neither served nor yet
+   * fetched, a browser where it will not load - and never rejects. A face is then followed by its box, as
+   * it always was.
+   *
+   * Optional; absent, the same. `composerMediaHost()` has one on every platform, and so does the browser
+   * default: from the files a host serves for MediaPipe in a browser, and on a phone, whose app carries
+   * none, from the files `prepareFaceFinder` fetched and kept (`docs/media.md`).
+   */
+  faceFinder?(): Promise<FaceFinder | null>;
 
   /**
    * Stops every search [findSubjects] is running for a source not among `keep`: the customer moved
@@ -621,6 +638,13 @@ export interface EditorRenderHost {
    * editing rather than before it.
    */
   encodeSupport?(frames: readonly { width: number; height: number; fps: number }[]): Promise<readonly EditorEncodeSupport[]>;
+
+  /**
+   * What this host's render draws beyond what every build draws ([RenderFeature]): the editor offers only the
+   * tools whose look the export keeps - Flat surface needs `overlayQuad`, Behind people `peopleMatte`.
+   * Optional, and a host that leaves it out is taken to draw none of them.
+   */
+  renderFeatures?(): Promise<readonly RenderFeature[]>;
 }
 
 export interface RenderRequest {
