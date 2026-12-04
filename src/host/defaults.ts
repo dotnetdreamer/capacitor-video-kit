@@ -1,13 +1,4 @@
-import {
-  DEFAULT_OUTPUT,
-  OUTPUT_FPS,
-  OUTPUT_QUALITIES,
-  aspectOf,
-  byteCeiling,
-  normaliseOutput,
-  outputFor,
-  qualityOf,
-} from '../editor';
+import { DEFAULT_OUTPUT, OUTPUT_FPS, OUTPUT_QUALITIES, aspectOf, byteCeiling, normaliseOutput, outputFor, qualityOf } from '../editor';
 
 import type { FindMatteResult, FindSubjectsResult, MatteStage, MatteTarget, PickAudioFileResult } from '../video-composer/definitions';
 import { loadFaceFinder } from '../video-composer/web/faces';
@@ -123,6 +114,8 @@ export function resolveEditorHost(host?: VideoEditorHost): ResolvedEditorHost {
       // Bound, because a host that implements these as methods of a class or an Angular service
       // loses `this` the moment the editor holds the function on its own.
       measureInsets: platform?.measureInsets?.bind(platform) ?? null,
+      measureCutouts: platform?.measureCutouts?.bind(platform) ?? null,
+      measureMemory: platform?.measureMemory?.bind(platform) ?? null,
       debug: platform?.debug ?? false,
     },
     output: resolveOutputOptions(host?.output),
@@ -152,7 +145,7 @@ export function resolveEditorHost(host?: VideoEditorHost): ResolvedEditorHost {
  */
 function resolveOutputOptions(options?: EditorOutputOptions): ResolvedOutputOptions {
   const qualities = keep(
-    OUTPUT_QUALITIES.map((one) => one.id),
+    OUTPUT_QUALITIES.map(one => one.id),
     options?.qualities,
   );
   const fps = keep([...OUTPUT_FPS], options?.fps);
@@ -160,8 +153,7 @@ function resolveOutputOptions(options?: EditorOutputOptions): ResolvedOutputOpti
   // The host's own starting frame, or the smallest thing it allows - never a frame its own editor
   // would not offer, which would open the quality sheet with nothing lit.
   const wanted = options?.initial ? normaliseOutput(options.initial) : DEFAULT_OUTPUT;
-  const allowed =
-    qualities.includes(qualityOf(wanted).id) && fps.includes(wanted.fps) && aspects.includes(aspectOf(wanted));
+  const allowed = qualities.includes(qualityOf(wanted).id) && fps.includes(wanted.fps) && aspects.includes(aspectOf(wanted));
   return {
     qualities,
     fps,
@@ -174,7 +166,7 @@ function resolveOutputOptions(options?: EditorOutputOptions): ResolvedOutputOpti
 /** The package's own list, narrowed to what the host asked for, in the package's order. */
 function keep<T>(all: readonly T[], wanted: readonly T[] | undefined): T[] {
   if (!wanted?.length) return [...all];
-  const kept = all.filter((one) => wanted.includes(one));
+  const kept = all.filter(one => wanted.includes(one));
   return kept.length > 0 ? kept : [...all];
 }
 
@@ -518,8 +510,8 @@ function bridgeWithAudioPicker(): NativeBridge | null {
   // `convertFileSrc` is what [readFileBlob] reaches the copy through, by way of [webViewUrl], which
   // reads this same global: without it the copy is a `file://` URI no page can fetch.
   if (typeof bridge.nativePromise !== 'function' || typeof bridge.convertFileSrc !== 'function') return null;
-  const plugin = bridge.PluginHeaders?.find((header) => header.name === 'VideoComposer');
-  return plugin?.methods.some((method) => method.name === 'pickAudioFile') ? (bridge as NativeBridge) : null;
+  const plugin = bridge.PluginHeaders?.find(header => header.name === 'VideoComposer');
+  return plugin?.methods.some(method => method.name === 'pickAudioFile') ? (bridge as NativeBridge) : null;
 }
 
 /**
@@ -549,11 +541,7 @@ async function pickAudioThroughKit(bridge: NativeBridge): Promise<PickedAudio | 
   const picked = await bridge.nativePromise<PickAudioFileResult>('VideoComposer', 'pickAudioFile', {});
   if (picked.cancelled || !picked.uri) return null;
   const bytes = await readFileBlob(picked.uri);
-  return await pickedAudio(
-    picked.mimeType ? new Blob([bytes], { type: picked.mimeType }) : bytes,
-    picked.fileName || 'Sound',
-    await composerLength(bridge, picked.uri),
-  );
+  return await pickedAudio(picked.mimeType ? new Blob([bytes], { type: picked.mimeType }) : bytes, picked.fileName || 'Sound', await composerLength(bridge, picked.uri));
 }
 
 /**
@@ -580,8 +568,8 @@ async function pickAudioThroughKit(bridge: NativeBridge): Promise<PickedAudio | 
  * [bridgeWithAudioPicker] gives.
  */
 async function composerLength(bridge: NativeBridge, uri: string): Promise<number | null> {
-  const plugin = bridge.PluginHeaders?.find((header) => header.name === 'VideoComposer');
-  if (!plugin?.methods.some((method) => method.name === 'probe')) return null;
+  const plugin = bridge.PluginHeaders?.find(header => header.name === 'VideoComposer');
+  if (!plugin?.methods.some(method => method.name === 'probe')) return null;
   try {
     const { durationMs } = await bridge.nativePromise<{ durationMs: number }>('VideoComposer', 'probe', { uri });
     return durationMs > 0 ? Math.round(durationMs) : null;
@@ -626,7 +614,7 @@ async function pickFile(accept: string): Promise<File | null> {
  * and the input goes with it.
  */
 function pickFiles(accept: string, multiple: boolean): Promise<File[]> {
-  return new Promise((resolve) => {
+  return new Promise(resolve => {
     const input = document.createElement('input');
     input.type = 'file';
     input.accept = accept;
@@ -711,12 +699,8 @@ export async function browserMatte(source: EditorSource, target: MatteTarget, on
  * Exported for `probeMediaDuration` in `video-composer/media-host`, which falls back on it for a
  * file the composer could not read, or one it read no length from.
  */
-export function mediaDuration(
-  kind: 'video' | 'audio',
-  src: string,
-  timeoutMs = kind === 'video' ? VIDEO_METADATA_TIMEOUT_MS : AUDIO_METADATA_TIMEOUT_MS,
-): Promise<number | null> {
-  return new Promise((resolve) => {
+export function mediaDuration(kind: 'video' | 'audio', src: string, timeoutMs = kind === 'video' ? VIDEO_METADATA_TIMEOUT_MS : AUDIO_METADATA_TIMEOUT_MS): Promise<number | null> {
+  return new Promise(resolve => {
     if (!src) {
       resolve(null);
       return;
@@ -736,8 +720,7 @@ export function mediaDuration(
       resolve(value);
     };
     const timer = setTimeout(() => done(null), timeoutMs);
-    probe.onloadedmetadata = () =>
-      done(Number.isFinite(probe.duration) && probe.duration > 0 ? Math.round(probe.duration * 1000) : 0);
+    probe.onloadedmetadata = () => done(Number.isFinite(probe.duration) && probe.duration > 0 ? Math.round(probe.duration * 1000) : 0);
     probe.onerror = () => done(null);
     probe.src = src;
   });
@@ -749,7 +732,7 @@ export function mediaDuration(
  * refusal rather than a fallback.
  */
 function imageAspect(uri: string): Promise<number | null> {
-  return new Promise((resolve) => {
+  return new Promise(resolve => {
     const img = new Image();
     let settled = false;
     const done = (value: number | null): void => {
@@ -817,7 +800,7 @@ async function canvasThumbnails({ source, timesMs, maxHeight }: ThumbnailRequest
 
 /** Whether `event` arrived before `timeoutMs`, with `error` counting as a no. */
 function mediaEvent(video: HTMLVideoElement, event: string, timeoutMs: number): Promise<boolean> {
-  return new Promise((resolve) => {
+  return new Promise(resolve => {
     let settled = false;
     const done = (ok: boolean): void => {
       if (settled) return;

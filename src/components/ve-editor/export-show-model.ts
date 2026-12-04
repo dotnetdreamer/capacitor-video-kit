@@ -1,4 +1,5 @@
-import { cometPill, type Pill } from './export-island';
+import { resolveFilterOps, type EditManifest } from '../../editor/edit-manifest';
+import { cometPill, type IslandKind, type Pill } from './export-island';
 
 /**
  * The export screen's show, as numbers: where everything is at any moment, worked out from the
@@ -32,6 +33,11 @@ export interface ExportLayout {
   /** Where every drop hangs from: the middle of the light's lower line, 2.3 under the island. */
   readonly dropX: number;
   readonly dropTop: number;
+  /**
+   * How big the drops are against the post's: 1 under an island, a stand-in or a notch, less under
+   * a camera's hole whose ring is narrower than they are ([dropScale]).
+   */
+  readonly dropScale: number;
   readonly ringX: number;
   readonly ringY: number;
 }
@@ -46,7 +52,7 @@ export const TARGET_R = 8.5;
 /** The post's ring is 331.2 down a screen 852 tall; a taller or shorter screen keeps the proportion. */
 const RING_DOWN = 331.2 / 852;
 
-export function exportLayout(width: number, height: number, island: Pill): ExportLayout {
+export function exportLayout(width: number, height: number, island: Pill & { readonly kind?: IslandKind }): ExportLayout {
   const comet = cometPill(island);
   const dropTop = comet.y + comet.height;
   return {
@@ -56,6 +62,7 @@ export function exportLayout(width: number, height: number, island: Pill): Expor
     comet,
     dropX: island.x + island.width / 2,
     dropTop,
+    dropScale: dropScale(comet),
     ringX: width / 2,
     // Never so high that the drop would land before it has fallen clear of the island.
     ringY: Math.max(height * RING_DOWN, dropTop + FIRST_REST_DEPTH + TRACK_R + 40),
@@ -146,6 +153,32 @@ const FIRST: readonly Key[] = [
   [1233, 25.8, 34.0, 16.2],
 ];
 
+/** The widest any drop gets: the first one's U. */
+const WIDEST_DROP = Math.max(...FIRST.map(key => key[1]));
+/**
+ * How far up a round underside a drop's sides may reach: 50 degrees either side of its lowest point.
+ * Any higher and the drop is no longer hanging from the light but holding it, like an egg cup.
+ */
+const DROP_REACH = Math.sin((50 * Math.PI) / 180);
+
+/**
+ * How big the drops are under `comet`, against the post's. Under an island, a stand-in or a notch,
+ * whose undersides have room for the widest of them, 1. Under a camera's hole, whose ring can be
+ * narrower than the first drop (23 px round a 20 px hole, against a drop 33 wide), as much smaller
+ * as keeps the widest one's sides on the ring's lower part. Everything a drop becomes is scaled with
+ * it, the ball, the bead and the icon, so that nothing jumps in size as it lets go.
+ */
+function dropScale(comet: Pill): number {
+  const r = Math.min(comet.width, comet.height) / 2;
+  const room = Math.max(0, comet.width / 2 - r) + r * DROP_REACH;
+  return Math.min(1, (2 * room) / WIDEST_DROP);
+}
+
+function scaledHanging(shape: Hanging, scale: number): Hanging {
+  if (scale === 1) return shape;
+  return { width: shape.width * scale, depth: shape.depth * scale, neck: shape.neck * scale };
+}
+
 /** When the first drop lets go; the ball it becomes, and where its fall starts from rest. */
 export const FIRST_LETS_GO = 1250;
 const FIRST_BALL_R = 14.3;
@@ -217,10 +250,7 @@ export interface Ball {
   readonly ry: number;
 }
 
-export type FirstDrop =
-  | { readonly kind: 'hanging'; readonly shape: Hanging }
-  | { readonly kind: 'ball'; readonly ball: Ball }
-  | null;
+export type FirstDrop = { readonly kind: 'hanging'; readonly shape: Hanging } | { readonly kind: 'ball'; readonly ball: Ball } | null;
 
 /**
  * The first drop at `t`: hanging, then falling as a ball onto the target, which it reaches at
@@ -228,12 +258,13 @@ export type FirstDrop =
  * proportion to its speed, 34 by 48 px just before it lands (#317).
  */
 export function firstDrop(layout: ExportLayout, t: number): FirstDrop {
+  const scale = layout.dropScale;
   if (t < FIRST_LETS_GO) {
     const shape = hanging(FIRST, t);
-    return shape && shape.width > 0 ? { kind: 'hanging', shape } : null;
+    return shape && shape.width > 0 ? { kind: 'hanging', shape: scaledHanging(shape, scale) } : null;
   }
   if (t > FIRST_LANDS + 68) return null;
-  const top = layout.dropTop + FIRST_REST_DEPTH;
+  const top = layout.dropTop + FIRST_REST_DEPTH * scale;
   const fall = Math.max(1, layout.ringY - top);
   const s = Math.min(t, FIRST_LANDS) - FIRST_REST;
   const span = FIRST_LANDS - FIRST_REST;
@@ -245,19 +276,20 @@ export function firstDrop(layout: ExportLayout, t: number): FirstDrop {
   const stretch = 1 + 0.22 * speed * speed + wobble;
   return {
     kind: 'ball',
-    ball: { x: layout.dropX, y, rx: FIRST_BALL_R / Math.pow(stretch, 0.7), ry: FIRST_BALL_R * stretch },
+    ball: { x: layout.dropX, y, rx: (FIRST_BALL_R * scale) / Math.pow(stretch, 0.7), ry: FIRST_BALL_R * scale * stretch },
   };
 }
 
 /**
  * A timeline drop at `t` since it started, or null once it has let go (see [itemIcon]). `full`: started
- * once the figure was at 100%, so it holds its U [ITEM_HOLD_FULL] longer.
+ * once the figure was at 100%, so it holds its U [ITEM_HOLD_FULL] longer. `scale`: the layout's
+ * [ExportLayout.dropScale].
  */
-export function itemHanging(t: number, full = false): Hanging | null {
+export function itemHanging(t: number, full = false, scale = 1): Hanging | null {
   const own = full ? (t < ITEM_HOLD_AT ? t : t < ITEM_HOLD_AT + ITEM_HOLD_FULL ? ITEM_HOLD_AT : t - ITEM_HOLD_FULL) : t;
   if (own >= ITEM_LETS_GO) return null;
   const shape = hanging(ITEM, own);
-  return shape && shape.width > 0 ? shape : null;
+  return shape && shape.width > 0 ? scaledHanging(shape, scale) : null;
 }
 
 export interface Falling {
@@ -271,14 +303,17 @@ export interface Falling {
 /**
  * A timeline drop's icon at `t` since its drop started, from letting go to reaching the ring - and
  * sitting in its middle until its splat takes its place ([SPLASH_FROM]), as the post's does (#707).
+ * Out of a drop made smaller ([ExportLayout.dropScale]) it starts as much smaller, and grows to its
+ * own size on the way down.
  */
 export function itemIcon(layout: ExportLayout, t: number, full = false): Falling | null {
   const s = t - itemLetsGo(full);
   if (s < 0 || s >= ITEM_FALL + SPLASH_FROM) return null;
-  const top = layout.dropTop + ITEM_ICON_DEPTH;
+  const top = layout.dropTop + ITEM_ICON_DEPTH * layout.dropScale;
   const u = Math.min(1, s / ITEM_FALL);
   const squash = s < 67 ? 1 - s / 67 : 0;
-  return { x: layout.dropX, y: top + (layout.ringY - top) * u * u, sx: 1 + 0.25 * squash, sy: 1 - 0.28 * squash };
+  const size = layout.dropScale + (1 - layout.dropScale) * u;
+  return { x: layout.dropX, y: top + (layout.ringY - top) * u * u, sx: (1 + 0.25 * squash) * size, sy: (1 - 0.28 * squash) * size };
 }
 
 export interface Bead {
@@ -298,7 +333,7 @@ export function bead(layout: ExportLayout, since: number, scale = 1): Bead | nul
   const fall = Math.max(0, since - 117) / 1000;
   const y = layout.dropTop + 2.3 + 1.5 * Math.min(1, (since - 50) / 67) + 200 * fall + 714 * fall * fall;
   const alpha = since < 200 ? 1 : 1 - (since - 200) / 250;
-  return { x: layout.dropX, y, r: 1.8 * scale * grow, alpha };
+  return { x: layout.dropX, y, r: 1.8 * scale * layout.dropScale * grow, alpha };
 }
 
 /* ------------------------------------------------------------------------------- target */
@@ -364,9 +399,16 @@ export function wordsShow(t: number): { alpha: number; lift: number; cancel: num
 
 /* ------------------------------------------------------------------------- the timeline */
 
-export type DripKind = 'sound' | 'overlay' | 'text' | 'sticker' | 'effect' | 'transition';
+/**
+ * What a timeline drop stands for. The first six are the post's; `clip` is the footage itself, for
+ * a post with none of the others on it ([dripOrder]).
+ */
+export type DripKind = 'sound' | 'overlay' | 'text' | 'sticker' | 'effect' | 'transition' | 'clip';
 
-/** The colour each kind of drop hangs in, read off the post's drops at their biggest. */
+/**
+ * The colour each kind of drop hangs in, read off the post's drops at their biggest. The post has
+ * no clip drop: its colour is the one hue the others leave out, as strong as they are.
+ */
 export const DRIP_COLOURS: Readonly<Record<DripKind, Rgb>> = {
   sound: [50, 156, 143],
   overlay: [86, 157, 114],
@@ -374,6 +416,7 @@ export const DRIP_COLOURS: Readonly<Record<DripKind, Rgb>> = {
   sticker: [64, 131, 189],
   effect: [106, 92, 171],
   transition: [72, 178, 22],
+  clip: [190, 76, 104],
 };
 
 /**
@@ -381,10 +424,69 @@ export const DRIP_COLOURS: Readonly<Record<DripKind, Rgb>> = {
  * Played round again from the start, which is what a longer export would need.
  */
 export const DRIP_ORDER: readonly DripKind[] = [
-  'sound', 'overlay', 'text', 'sticker', 'effect', 'sticker', 'text', 'transition', 'sticker',
-  'effect', 'sticker', 'text', 'sticker', 'transition', 'sticker', 'text', 'effect', 'overlay',
-  'sticker', 'text', 'sticker', 'effect', 'transition', 'sticker', 'text', 'sticker', 'effect',
+  'sound',
+  'overlay',
+  'text',
+  'sticker',
+  'effect',
+  'sticker',
+  'text',
+  'transition',
+  'sticker',
+  'effect',
+  'sticker',
+  'text',
+  'sticker',
+  'transition',
+  'sticker',
+  'text',
+  'effect',
+  'overlay',
+  'sticker',
+  'text',
+  'sticker',
+  'effect',
+  'transition',
+  'sticker',
+  'text',
+  'sticker',
+  'effect',
 ];
+
+/**
+ * The kinds of drop a post has something on its timeline for, so the drops say what went into it: a
+ * post with no sound drips no note, and one with no words no "Aa".
+ *
+ * - sound: music, a sound lane, a sound effect or a voiceover. A clip's own sound is the footage's,
+ *   not something put on the timeline, and drips nothing.
+ * - overlay: a video layer over the base, or a picture laid over it.
+ * - text and sticker: those overlays.
+ * - effect: an effect overlay, a zoom, or a filter or Adjust slider that changes the picture.
+ * - transition: a cut between two clips that has one. The first clip of a row has nothing before it,
+ *   so a transition it carries never plays, and is not counted.
+ */
+export function postDripKinds(manifest: EditManifest): ReadonlySet<DripKind> {
+  const kinds = new Set<DripKind>();
+  const overlays = manifest.overlays;
+  const sounds = (manifest.audioTracks ?? []).some(track => track.clips.length > 0) || (manifest.audioEffects ?? []).length > 0;
+  if (manifest.music || sounds || manifest.voiceovers.length > 0) kinds.add('sound');
+  if (manifest.videoTracks.some(track => track.clips.length > 0) || overlays.some(overlay => overlay.kind === 'image')) kinds.add('overlay');
+  if (overlays.some(overlay => overlay.kind === 'text')) kinds.add('text');
+  if (overlays.some(overlay => overlay.kind === 'sticker')) kinds.add('sticker');
+  if (overlays.some(overlay => overlay.kind === 'effect') || manifest.zooms.length > 0 || resolveFilterOps(manifest).length > 0) kinds.add('effect');
+  const rows = [manifest.clips, ...manifest.videoTracks.map(track => track.clips)];
+  if (rows.some(clips => clips.slice(1).some(clip => clip.transitionIn))) kinds.add('transition');
+  return kinds;
+}
+
+/**
+ * The order a post's drops come in: [DRIP_ORDER] with only the kinds it has, which keeps the post's
+ * own rhythm between them. A post with none of them drips its clips.
+ */
+export function dripOrder(kinds: ReadonlySet<DripKind>): readonly DripKind[] {
+  const order = DRIP_ORDER.filter(kind => kinds.has(kind));
+  return order.length > 0 ? order : ['clip'];
+}
 
 /**
  * When each of the post's timeline drops starts to hang, its first frame under the island: not
@@ -393,8 +495,7 @@ export const DRIP_ORDER: readonly DripKind[] = [
  * as the post's last two are.
  */
 export const DRIP_STARTS: readonly number[] = [
-  1933, 2433, 2800, 3267, 3633, 4100, 4533, 4933, 5400, 5867, 6233, 6700, 7100, 7533, 7933, 8400, 8900,
-  9300, 9700, 10167, 10567, 10967, 11400, 11833, 12300, 13000, 13733,
+  1933, 2433, 2800, 3267, 3633, 4100, 4533, 4933, 5400, 5867, 6233, 6700, 7100, 7533, 7933, 8400, 8900, 9300, 9700, 10167, 10567, 10967, 11400, 11833, 12300, 13000, 13733,
 ];
 export const DRIP_EVERY = 433;
 export const DRIP_EVERY_FULL = 720;
@@ -518,6 +619,34 @@ export const DONE = { settle: 0, fill: 150, floodFrom: 50, flood: 117, tickFrom:
 
 /** Called off: the ring folds (#202 to #205), bursts (#206 to #214), flies home (#215 to #222), the island glows (#223 to #230), the screen lifts (#231 to #233). */
 export const CANCEL = { fold: 100, burst: 300, home: 270, glow: 270, lift: 100 } as const;
+
+/**
+ * How big a piece flying home on a cancel is, as a share of its size as it set off, `k` of the way
+ * there (0 to 1): 0.4 of it under the island, and that times [ExportLayout.dropScale] under a
+ * camera with less room, so it arrives in proportion to the drop it is taken back into.
+ */
+export function homeSize(k: number, dropScale: number): number {
+  return 1 - (1 - 0.4 * dropScale) * k;
+}
+
+/* -------------------------------------------------------------------------- the light show */
+
+/**
+ * Below this much memory in all, the export screen's show is the light one: the post held still in
+ * its ring rather than played, and the canvas drawn at CSS pixels rather than the screen's own.
+ *
+ * Measured on a Redmi 9A, 1.8 GB as Android counts it. The whole show added about 54 MB of graphics
+ * memory to the app (34 MB of it the canvas at twice CSS pixels, most of the rest the post playing),
+ * and beside the encoder Android killed the app for memory a few seconds into its exports. The light
+ * one adds about 14 MB, and its exports finished. A Galaxy A13 (2.7 GB counted) exports with the
+ * whole show.
+ */
+export const LIGHT_SHOW_BELOW_BYTES = 2.5 * 1024 ** 3;
+
+/** Whether a device with `totalBytes` of memory in all gets the light show. Unknown (null, 0) does not. */
+export function wantsLightShow(totalBytes: number | null | undefined): boolean {
+  return typeof totalBytes === 'number' && totalBytes > 0 && totalBytes < LIGHT_SHOW_BELOW_BYTES;
+}
 
 /* -------------------------------------------------------------------------------- helpers */
 

@@ -52,6 +52,7 @@ export type {
   CatalogueSound,
   ConfirmRequest,
   EditorCancelReason,
+  EditorCutout,
   EditorEditingOptions,
   EditorEncodeSupport,
   EditorInsets,

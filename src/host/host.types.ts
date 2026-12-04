@@ -746,6 +746,31 @@ export interface EditorPlatformHost {
    */
   measureInsets?(): Promise<EditorInsets>;
 
+  /**
+   * Where the screen has no pixels because its camera is there - a hole in the screen, or a notch
+   * hanging from its top edge - so the export screen's light runs round the phone's own camera
+   * rather than round a stand-in under the status bar. Defaults to absent, and the stand-in is what
+   * every device gets: a page can neither see a cutout nor ask for one.
+   *
+   * In a typical Android host it is `() => VideoComposer.displayCutout().then(r => r.cutouts)`, which
+   * answers only the boxes the WebView is laid out under, so a WebView below an opaque status bar
+   * answers none. Asked as the editor opens and again whenever the window changes size, like
+   * [measureInsets], because the same edge-to-edge flags move the WebView out from under it.
+   */
+  measureCutouts?(): Promise<readonly EditorCutout[]>;
+
+  /**
+   * How much memory the device has in all, in bytes; null or 0 where that cannot be known. Defaults
+   * to absent, and every device is then taken to have room to spare.
+   *
+   * For the export screen, whose show draws at the screen's full density and plays the post in its
+   * ring while the video is built. On a phone with 2 GB that, beside the encoder, was enough for
+   * Android to kill the app for memory a few seconds into the export. Below `LIGHT_SHOW_BELOW_BYTES`
+   * the show holds the post still in its ring and draws at CSS pixels. In a typical Android host it
+   * is `() => VideoComposer.deviceMemory().then(r => r.totalBytes)`. Asked once, as the editor opens.
+   */
+  measureMemory?(): Promise<number | null>;
+
   /** Guards the package's console output, the way a host application's own debug flag does. */
   debug?: boolean;
 }
@@ -756,6 +781,18 @@ export interface EditorInsets {
   top: number;
   /** The navigation bar or the gesture pill. */
   bottom: number;
+}
+
+/**
+ * A box of the screen with no pixels in it, in CSS pixels of the WebView from its top left: the
+ * bounding box the platform gives for a camera's hole or notch. A notch is a box from the top edge
+ * down; a hole is one clear of it.
+ */
+export interface EditorCutout {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 export interface EditorKeyboardHost {
@@ -867,5 +904,9 @@ export interface ResolvedPlatformHost {
    * browser was already applying. `envSafeAreaInsets()` is that reading, for a host that wants it.
    */
   measureInsets: (() => Promise<EditorInsets>) | null;
+  /** Null where the host gave none: the export screen then runs its light round a stand-in. */
+  measureCutouts: (() => Promise<readonly EditorCutout[]>) | null;
+  /** Null where the host gave none: the export screen then draws its whole show. */
+  measureMemory: (() => Promise<number | null>) | null;
   debug: boolean;
 }

@@ -1,5 +1,5 @@
 import { EDITOR_ICON_VIEW_BOX, EDITOR_ICONS, type EditorIconName } from '../../icons/icons';
-import { exportIsland } from './export-island';
+import { exportIsland, type CutoutBox } from './export-island';
 import {
   ARC,
   type Ball,
@@ -21,6 +21,7 @@ import {
   FIRST_LANDS,
   FIRST_LETS_GO,
   firstDrop,
+  homeSize,
   itemHanging,
   itemIcon,
   itemLands,
@@ -48,7 +49,7 @@ import {
   paintComet,
   paintDiscEdge,
   paintFlood,
-  paintHanging,
+  paintHangingUnder,
   paintIcon,
   paintPicture,
   paintFront,
@@ -80,6 +81,24 @@ export interface ShowWords {
   readonly hint: string;
 }
 
+export interface ShowOptions {
+  readonly reducedMotion?: boolean;
+  readonly clock?: () => number;
+  /** See [ExportShow.setCutouts]. */
+  readonly cutouts?: readonly CutoutBox[];
+  /**
+   * The kinds the timeline's drops come in, in order, played round again from the start: the post's
+   * own ([dripOrder]). The post's whole order, [DRIP_ORDER], when not given or empty.
+   */
+  readonly order?: readonly DripKind[];
+  /**
+   * The most device pixels the canvas draws per CSS pixel: 3 when not given. 1 is the light show's
+   * ([wantsLightShow]): on a screen at twice CSS pixels, a canvas a quarter the size, its lines and
+   * words a little softer.
+   */
+  readonly maxScale?: number;
+}
+
 const ICON_OF: Readonly<Record<DripKind, EditorIconName>> = {
   sound: 'musical-note',
   overlay: 'copy-outline',
@@ -87,6 +106,7 @@ const ICON_OF: Readonly<Record<DripKind, EditorIconName>> = {
   sticker: 'happy',
   effect: 'sparkles',
   transition: 'transition',
+  clip: 'videocam-outline',
 };
 
 interface Drip {
@@ -120,6 +140,11 @@ interface Snapshot {
   readonly ring: number;
   readonly kinds: readonly DripKind[];
   readonly drop: Ball | null;
+  /**
+   * How far the words and the Cancel button had come up ([wordsShow]): a Back pressed before they
+   * have fades them from there, not from full.
+   */
+  readonly words: { readonly alpha: number; readonly lift: number; readonly cancel: number };
 }
 
 interface Roll {
@@ -155,20 +180,39 @@ export class ExportShow {
   private pictureFresh = false;
   private phase: Phase = { kind: 'run' };
   private rolls: Roll[] = [];
+  /** When the figure rolled to nothing, on a cancel; null while it shows. */
+  private figureGoneAt: number | null = null;
+  private readonly order: readonly DripKind[];
+  private readonly maxScale: number;
   private font = 'system-ui, -apple-system, sans-serif';
   private accent: Rgb = LIME;
   private arc: Rgb = ARC;
   private destroyed = false;
   private written = new Map<string, string>();
+  /** What the platform says is cut out of the screen; see [setCutouts]. */
+  private cutouts: readonly CutoutBox[];
 
   constructor(
     private readonly parts: ShowParts,
     private readonly words: ShowWords,
-    options: { readonly reducedMotion?: boolean; readonly clock?: () => number } = {},
+    options: ShowOptions = {},
   ) {
     this.ctx = parts.canvas.getContext('2d');
     this.clock = options.clock ?? (() => performance.now());
     this.still = !!options.reducedMotion;
+    this.cutouts = options.cutouts ?? [];
+    this.order = options.order?.length ? options.order : DRIP_ORDER;
+    this.maxScale = Math.max(1, options.maxScale ?? 3);
+  }
+
+  /**
+   * The boxes the platform says the screen has no pixels in, from the viewport's top left: the
+   * phone's camera, which the light then runs round instead of a stand-in ([exportIsland]). A
+   * measurement that arrives mid show moves the light, as a new safe area does.
+   */
+  setCutouts(cutouts: readonly CutoutBox[]): void {
+    this.cutouts = cutouts;
+    if (this.layout) this.measure();
   }
 
   /**
@@ -241,11 +285,12 @@ export class ExportShow {
     const drop = firstDrop(this.layoutNow(), now);
     const landed = this.dripCount;
     const kinds: DripKind[] = [];
-    for (let i = Math.max(0, landed - 8); i < landed; i++) kinds.push(DRIP_ORDER[i % DRIP_ORDER.length]);
+    for (let i = Math.max(0, landed - 8); i < landed; i++) kinds.push(this.order[i % this.order.length]);
     const snapshot: Snapshot = {
       ring: now >= SPLAT.from ? ringRadius(now) : 0,
       kinds,
       drop: drop?.kind === 'ball' ? drop.ball : null,
+      words: wordsShow(this.still ? Math.max(now, SETTLED) : now),
     };
     return new Promise(resolve => {
       this.phase = { kind: 'cancel', from: this.still ? now - CANCEL.fold - CANCEL.burst - CANCEL.home - CANCEL.glow : now, snapshot, resolve, resolved: false };
@@ -272,9 +317,9 @@ export class ExportShow {
     const style = getComputedStyle(screen);
     const safeTop = parseFloat(style.paddingTop) || 0;
     const platform = (globalThis as { Capacitor?: { getPlatform?: () => string } }).Capacitor?.getPlatform?.() ?? 'web';
-    const island = exportIsland({ left: rect.left, top: rect.top, width: rect.width, viewportWidth: window.innerWidth, safeTop, platform });
+    const island = exportIsland({ left: rect.left, top: rect.top, width: rect.width, viewportWidth: window.innerWidth, safeTop, platform, cutouts: this.cutouts });
     this.layout = exportLayout(rect.width, rect.height, island);
-    this.scale = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
+    this.scale = Math.min(this.maxScale, Math.max(1, window.devicePixelRatio || 1));
     const canvas = this.parts.canvas;
     const w = Math.round(rect.width * this.scale);
     const h = Math.round(rect.height * this.scale);
@@ -332,7 +377,7 @@ export class ExportShow {
       const start = this.nextDrip;
       // Hung longer once the render has said it is at 100%, as the post's last three were.
       const hangsLonger = this.reportedFullAt !== null && this.reportedFullAt <= start;
-      this.drips.push({ kind: DRIP_ORDER[this.dripCount % DRIP_ORDER.length], start, full: hangsLonger, index: this.dripCount });
+      this.drips.push({ kind: this.order[this.dripCount % this.order.length], start, full: hangsLonger, index: this.dripCount });
       this.dripCount++;
       const full = this.fullAt !== null && this.fullAt <= start;
       this.nextDrip = full ? start + DRIP_EVERY_FULL : (DRIP_STARTS[this.dripCount] ?? start + DRIP_EVERY);
@@ -395,7 +440,7 @@ export class ExportShow {
 
   private drawFirstDrop(ctx: CanvasRenderingContext2D, layout: ExportLayout, t: number): void {
     const drop = firstDrop(layout, t);
-    if (drop?.kind === 'hanging') paintHanging(ctx, layout.dropX, layout.dropTop, drop.shape, this.accent);
+    if (drop?.kind === 'hanging') paintHangingUnder(ctx, layout.comet, layout.dropX, layout.dropTop, drop.shape, this.accent);
     else if (drop?.kind === 'ball' && t < SPLAT.from) paintBall(ctx, drop.ball, this.accent);
     // Flattened across the target for a frame or two as it lands.
     if (t >= SPLAT.from && t < SPLAT.to) {
@@ -408,8 +453,8 @@ export class ExportShow {
 
   private drawDrip(ctx: CanvasRenderingContext2D, layout: ExportLayout, t: number, drip: Drip): void {
     const colour = DRIP_COLOURS[drip.kind];
-    const hanging = itemHanging(t, drip.full);
-    if (hanging) paintHanging(ctx, layout.dropX, layout.dropTop, hanging, colour);
+    const hanging = itemHanging(t, drip.full, layout.dropScale);
+    if (hanging) paintHangingUnder(ctx, layout.comet, layout.dropX, layout.dropTop, hanging, colour);
     const left = bead(layout, t - itemLetsGo(drip.full), 0.8);
     if (left) paintBead(ctx, left, colour);
     const icon = itemIcon(layout, t, drip.full);
@@ -442,7 +487,9 @@ export class ExportShow {
    */
   private drawFigure(ctx: CanvasRenderingContext2D, x: number, baseline: number, t: number): void {
     const value = this.phase.kind === 'cancel' ? this.cancelFigure(t) : Math.floor(this.shown * 100 + 1e-6);
-    const digits = String(value).split('');
+    // Rolled to nothing: each digit goes up and out as one does on a change, and nothing follows it.
+    if (value === null && this.figureGoneAt === null) this.figureGoneAt = t;
+    const digits = value === null ? this.rolls.map(() => '') : String(value).split('');
     while (this.rolls.length < digits.length) this.rolls.unshift({ digit: '', from: null, at: -Infinity });
     while (this.rolls.length > digits.length) this.rolls.shift();
     digits.forEach((digit, i) => {
@@ -473,16 +520,24 @@ export class ExportShow {
       ctx.globalAlpha = base;
       left += figure;
     }
-    ctx.fillText('%', left, baseline);
+    // The sign goes up and out with the digits.
+    const gone = this.figureGoneAt === null ? 0 : this.still ? 1 : clamp01((t - this.figureGoneAt) / ROLL);
+    if (gone < 1) {
+      const base = ctx.globalAlpha;
+      ctx.globalAlpha = base * (1 - gone);
+      ctx.fillText('%', left, baseline - rise * gone);
+      ctx.globalAlpha = base;
+    }
     ctx.textAlign = 'center';
   }
 
   /* ------------------------------------------------------------------------------ cancel */
 
-  private cancelFigure(t: number): number {
+  /** The figure during a cancel: as it was for the ring's held frame, then nothing (null). */
+  private cancelFigure(t: number): number | null {
     const phase = this.phase;
-    if (phase.kind !== 'cancel') return 0;
-    return t - phase.from < CANCEL.fold + 33 ? Math.floor(this.shown * 100) : 0;
+    if (phase.kind !== 'cancel') return null;
+    return t - phase.from < CANCEL.fold + 33 ? Math.floor(this.shown * 100) : null;
   }
 
   private drawCancel(ctx: CanvasRenderingContext2D, layout: ExportLayout, t: number, phase: Extract<Phase, { kind: 'cancel' }>): void {
@@ -505,7 +560,7 @@ export class ExportShow {
     // The ring holds a frame (#203), then folds: the picture shrinks into a ball of lime (#204, #205).
     if (snap.ring > 0 && s < burstAt + 33) {
       const u = smoothstep(33, fold, s);
-      const disc = (snap.ring * (DISC_R / TRACK_R)) * (1 - u) + CANCEL_BALL * u;
+      const disc = snap.ring * (DISC_R / TRACK_R) * (1 - u) + CANCEL_BALL * u;
       paintPicture(ctx, this.pictureNow(), this.pictureSizeNow(), cx, cy, disc, 1 - u);
       paintBall(ctx, { x: cx, y: cy, rx: disc, ry: disc }, this.accent, u);
       paintRing(ctx, cx, cy, snap.ring - (snap.ring - 50) * u, this.shown, 1 - u, 1 - clamp01((s - 33) / 100), this.arc);
@@ -526,7 +581,7 @@ export class ExportShow {
       const bx = cx - 19 * clamp01((s - fold) / 100);
       const x = bx + (layout.dropX - bx) * k;
       const y = cy + (layout.dropTop + 6 - cy) * k;
-      const r = CANCEL_BALL * (1 - 0.6 * k);
+      const r = CANCEL_BALL * homeSize(k, layout.dropScale);
       const stretch = 1 + 0.35 * Math.sin(Math.PI * away);
       paintBall(ctx, { x, y, rx: r / Math.sqrt(stretch), ry: r * stretch }, this.accent);
     }
@@ -547,13 +602,15 @@ export class ExportShow {
         const by = cy + py * out;
         const x = bx + (layout.dropX - bx) * k;
         const y = by + (layout.dropTop + 6 - by) * k;
-        const size = pop * (1 - 0.6 * k);
+        const size = pop * homeSize(k, layout.dropScale);
         if (back < 1) paintIcon(ctx, this.iconFor(kind), x, y, size, size);
       });
     } else if (snap.drop && s < glowAt) {
-      // A drop still falling when Cancel was pressed goes straight back up.
+      // A drop still falling when Cancel was pressed goes straight back up. It is already the size
+      // the camera leaves room for, so it shrinks only as much as a full-size one would.
       const k = 1 - Math.pow(1 - clamp01(s / glowAt), 2);
-      paintBall(ctx, { x: snap.drop.x, y: snap.drop.y + (layout.dropTop + 6 - snap.drop.y) * k, rx: snap.drop.rx * (1 - 0.6 * k), ry: snap.drop.ry * (1 - 0.6 * k) }, this.accent);
+      const size = homeSize(k, 1);
+      paintBall(ctx, { x: snap.drop.x, y: snap.drop.y + (layout.dropTop + 6 - snap.drop.y) * k, rx: snap.drop.rx * size, ry: snap.drop.ry * size }, this.accent);
     }
 
     // What flew home hangs under the island a moment and is taken back in (#223 to #231).
@@ -561,13 +618,15 @@ export class ExportShow {
       const u = clamp01((s - glowAt) / (glow + lift));
       const kind = snap.kinds[snap.kinds.length - 1];
       const colour = kind ? DRIP_COLOURS[kind] : this.accent;
-      paintHanging(ctx, layout.dropX, layout.dropTop, { width: 17 * (1 - u * 0.5), depth: 12 * (1 - u * 0.7), neck: 17 * (1 - u * 0.5) }, colour, veil);
+      const width = 17 * (1 - u * 0.5) * layout.dropScale;
+      paintHangingUnder(ctx, layout.comet, layout.dropX, layout.dropTop, { width, depth: 12 * (1 - u * 0.7) * layout.dropScale, neck: width }, colour, veil);
     }
 
-    // The words go, the figure rolls to nothing, the button fades after them.
-    const words = 1 - clamp01((s - 133) / 167);
-    if (words > 0) this.drawWords(ctx, layout, t, words, 0);
-    this.write('--ve-export-cancel', String(1 - clamp01((s - 300) / 100)));
+    // The words go, the figure rolls to nothing, the button fades after them: each from as far up
+    // as it had come when Cancel was pressed.
+    const words = snap.words.alpha * (1 - clamp01((s - 133) / 167));
+    if (words > 0) this.drawWords(ctx, layout, t, words, snap.words.lift);
+    this.write('--ve-export-cancel', String(snap.words.cancel * (1 - clamp01((s - 300) / 100))));
     this.write('--ve-export-veil', String(DIM * veil));
 
     if (s >= end && !phase.resolved) {
@@ -579,8 +638,15 @@ export class ExportShow {
   /** The colour of the last drop to have fallen into the ring, for what it leaves behind. */
   /* ------------------------------------------------------------------------------- icons */
 
+  /**
+   * The icons of the kinds this post's drops come in; no others are ever drawn. Each is baked as
+   * soon as it has loaded, one to a task, while the first drop is still forming. Baked when a drop
+   * first needed it, the bake held that drop's frame: 26-35 ms on a Galaxy A13 even in memory
+   * ([bakeIcon]), where a frame has 16.
+   */
   private loadIcons(): void {
-    for (const kind of Object.keys(ICON_OF) as DripKind[]) {
+    let ahead = Promise.resolve();
+    for (const kind of new Set(this.order)) {
       if (this.iconImages.has(kind)) continue;
       const markup = EDITOR_ICONS[ICON_OF[kind]] ?? '';
       const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${EDITOR_ICON_VIEW_BOX}" fill="#fff" style="color:#fff">${markup}</svg>`;
@@ -588,6 +654,19 @@ export class ExportShow {
       image.decoding = 'async';
       image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
       this.iconImages.set(kind, image);
+      // A still show drops nothing, so it never draws an icon.
+      if (!this.still) ahead = ahead.then(() => this.bakeAhead(kind, image));
+    }
+  }
+
+  /** Bakes one icon once its picture has loaded, in a task of its own. */
+  private async bakeAhead(kind: DripKind, image: HTMLImageElement): Promise<void> {
+    try {
+      await image.decode();
+      await new Promise(resolve => setTimeout(resolve));
+      if (!this.destroyed) this.iconFor(kind);
+    } catch {
+      // One that does not load is drawn as none, as before; one that fails to bake is tried again when a drop needs it.
     }
   }
 
@@ -626,7 +705,16 @@ const CANCEL_PLACES: readonly (readonly [number, number])[] = [
 
 /** The lime thrown off as the ring folds (#204 to #212). */
 const CANCEL_SPRAY: readonly (readonly [number, number, number])[] = [
-  [-52, -30, 2.2], [48, -40, 1.8], [60, 6, 1.6], [-58, 14, 2.0], [-30, 52, 1.6], [34, 46, 2.2], [6, -62, 1.8], [-40, -54, 1.4], [62, 34, 1.4], [-8, 64, 1.8],
+  [-52, -30, 2.2],
+  [48, -40, 1.8],
+  [60, 6, 1.6],
+  [-58, 14, 2.0],
+  [-30, 52, 1.6],
+  [34, 46, 2.2],
+  [6, -62, 1.8],
+  [-40, -54, 1.4],
+  [62, 34, 1.4],
+  [-8, 64, 1.8],
 ];
 
 /** A CSS colour as three numbers, by asking a canvas to read it; null for anything it cannot. */

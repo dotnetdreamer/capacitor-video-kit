@@ -70,6 +70,8 @@ import type {
   SubjectsProgressEvent,
   MatteProgressEvent,
   SystemInsetsResult,
+  DisplayCutoutResult,
+  DeviceMemoryResult,
   ThumbnailsOptions,
   ThumbnailsResult,
   VoiceRecordingResult,
@@ -583,6 +585,25 @@ export interface VideoComposerPlugin {
    * bottom edge. Measured, so it is 0 wherever the WebView already sits clear of the bars.
    */
   systemInsets(): Promise<SystemInsetsResult>;
+
+  /**
+   * Where the screen has no pixels because the camera is there, in CSS pixels of the WebView: a box
+   * for each of Android's display cutouts the WebView is laid out under, none before Android 9. Where
+   * Android gives the camera's own outline, as it can from Android 12, the box is round that, so a
+   * punch hole is the hole even on a phone that reports a box from the top edge down past it;
+   * otherwise it is the bounding box Android reports. Android's alone: the iOS plugin has no such
+   * method (an iPhone's island is found from its safe area), and a browser answers none.
+   */
+  displayCutout(): Promise<DisplayCutoutResult>;
+
+  /**
+   * How much memory the phone has, in bytes: all of it as the system counts it, what apps can have
+   * now, and whether Android counts it one of its smallest (Android Go). The editor's export screen
+   * draws a lighter show on a phone with little of it. Android's alone, like `displayCutout`: the
+   * iOS plugin has no such method, and a browser answers zeros, as it cannot know (its own
+   * `navigator.deviceMemory` is rounded to a power of two, and calls a 3 GB phone a 2 GB one).
+   */
+  deviceMemory(): Promise<DeviceMemoryResult>;
 
   /**
    * Moves (when the file is ours) or copies (when it is not) every input into the job folder, so

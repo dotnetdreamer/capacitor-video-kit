@@ -1,8 +1,13 @@
 package net.dotnetdreamer.videokit.videocomposer
 
 import android.Manifest
+import android.app.ActivityManager
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Path
+import android.graphics.Rect
+import android.graphics.Region
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
@@ -12,6 +17,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.util.Log
+import android.view.View
 import androidx.annotation.OptIn
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -1894,6 +1900,111 @@ class VideoComposerPlugin : Plugin() {
                     .put("bottom", bottomOverlap / density),
             )
         }
+    }
+
+    /**
+     * Where the screen has no pixels because the camera is there, in CSS pixels of the WebView from
+     * its top left: the editor's export screen runs its light round the phone's own hole or notch
+     * with them.
+     *
+     * One box for each of the window's display cutouts: where Android 12 and later can say, the box
+     * round the camera's own outline inside it, and otherwise the cutout's bounding box. The two
+     * differ on a punch-hole phone that names a box for apps to keep clear of
+     * (`config_mainBuiltInDisplayCutoutRectApproximation`, as Pixels, moto g's and the Fairphone 5
+     * do): Android reports that box, drawn from the top edge down past the hole, as the bounding
+     * box, and keeps the hole for `DisplayCutout.getCutoutPath`. The outline is in the display's
+     * coordinates where the boxes are in the window's (insetting a cutout moves its boxes and leaves
+     * its path), so the window's place on the screen comes off it; and it is copied first, because
+     * Android hands every caller the same cached path. Where there is no outline, before Android 12
+     * or on a phone that gives none, the bounding boxes go alone, and the kit tells a hole's box from
+     * a notch's by its shape.
+     *
+     * Only the boxes the WebView is laid out under. One below an opaque status bar is clear of a
+     * camera in it, and a page could not draw round that anyway. The boxes are in the window's own
+     * coordinates, so the WebView's place in the window comes off them, as in [systemInsets]. None
+     * before Android 9, which has no cutout to report (the compat insets answer null there).
+     */
+    @PluginMethod
+    fun displayCutout(call: PluginCall) {
+        val host = activity
+        val webView = bridge?.webView
+        if (host == null || webView == null) {
+            call.resolve(JSObject().put("cutouts", JSArray()))
+            return
+        }
+        host.runOnUiThread {
+            val boxes = JSArray()
+            val decor = host.window.decorView
+            val cutout = ViewCompat.getRootWindowInsets(decor)?.displayCutout
+            val density = host.resources.displayMetrics.density
+            if (cutout != null && density > 0f) {
+                val decorAt = IntArray(2).also { decor.getLocationOnScreen(it) }
+                val webAt = IntArray(2).also { webView.getLocationOnScreen(it) }
+                val webLeft = webAt[0] - decorAt[0]
+                val webTop = webAt[1] - decorAt[1]
+                val outline = cutoutOutline(decor, decorAt)
+                for (bounds in cutout.boundingRects) {
+                    if (bounds.isEmpty) continue
+                    val rect = outline?.let { outlineWithin(it, bounds) } ?: bounds
+                    val left = rect.left - webLeft
+                    val top = rect.top - webTop
+                    val clear = left + rect.width() <= 0 || top + rect.height() <= 0 ||
+                        left >= webView.width || top >= webView.height
+                    if (clear) continue
+                    boxes.put(
+                        JSObject()
+                            .put("x", left / density)
+                            .put("y", top / density)
+                            .put("width", rect.width() / density)
+                            .put("height", rect.height() / density),
+                    )
+                }
+            }
+            call.resolve(JSObject().put("cutouts", boxes))
+        }
+    }
+
+    /**
+     * The window's display cutout as its own outline, in the window's coordinates: null before
+     * Android 12, which has no outline to give, on a display with none, and where reading it fails.
+     */
+    private fun cutoutOutline(decor: View, decorAt: IntArray): Path? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
+        val shared = runCatching { decor.rootWindowInsets?.displayCutout?.cutoutPath }.getOrNull() ?: return null
+        return Path(shared).apply { offset(-decorAt[0].toFloat(), -decorAt[1].toFloat()) }
+    }
+
+    /** The box round the part of `outline` inside `bounds`, or null where none of it is. */
+    private fun outlineWithin(outline: Path, bounds: Rect): Rect? {
+        val region = Region()
+        if (!region.setPath(outline, Region(bounds))) return null
+        return region.bounds.takeUnless { it.isEmpty }
+    }
+
+    /**
+     * How much memory the phone has, in bytes: all of it as the system counts it (a "2 GB" phone
+     * has about 1.8 GB), what apps can have now without anything being killed for it, and whether
+     * Android counts it one of its smallest (Android Go), which ask apps to do less.
+     *
+     * For the editor's export screen, which draws a lighter show on a phone with little memory: a
+     * still post in its ring and its canvas at CSS pixels. The whole show, beside the encoder, had
+     * a Redmi 9A (2 GB) killed for memory a few seconds into every export.
+     */
+    @PluginMethod
+    fun deviceMemory(call: PluginCall) {
+        val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        if (manager == null) {
+            call.reject("no activity manager")
+            return
+        }
+        val info = ActivityManager.MemoryInfo()
+        manager.getMemoryInfo(info)
+        call.resolve(
+            JSObject()
+                .put("totalBytes", info.totalMem)
+                .put("availableBytes", info.availMem)
+                .put("lowRamDevice", manager.isLowRamDevice),
+        )
     }
 
     /**

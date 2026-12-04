@@ -1,4 +1,4 @@
-import type { Pill } from './export-island';
+import { pillLift, type Pill } from './export-island';
 import {
   ARC,
   ARC_WIDTH,
@@ -35,11 +35,32 @@ const HALO_WIDTH = 5.5;
 const HALO_ALPHA = 0.14;
 
 function pillPath(ctx: Ctx, pill: Pill): void {
+  ctx.beginPath();
+  pillOutline(ctx, pill);
+}
+
+/**
+ * A pill's outline, added to the path being built. Lying down, as an island is; standing up, as a
+ * notch deeper than half its width is once it is doubled above the top edge, with its round ends at
+ * the top and bottom.
+ */
+function pillOutline(ctx: Ctx, pill: Pill): void {
   const r = Math.min(pill.height, pill.width) / 2;
+  if (pill.height > pill.width) {
+    const cx = pill.x + r;
+    const top = pill.y + r;
+    const bottom = pill.y + pill.height - r;
+    ctx.moveTo(pill.x + pill.width, top);
+    ctx.lineTo(pill.x + pill.width, bottom);
+    ctx.arc(cx, bottom, r, 0, Math.PI);
+    ctx.lineTo(pill.x, top);
+    ctx.arc(cx, top, r, Math.PI, 2 * Math.PI);
+    ctx.closePath();
+    return;
+  }
   const left = pill.x + r;
   const right = pill.x + pill.width - r;
   const mid = pill.y + pill.height / 2;
-  ctx.beginPath();
   ctx.moveTo(left, pill.y);
   ctx.lineTo(right, pill.y);
   ctx.arc(right, mid, r, -Math.PI / 2, Math.PI / 2);
@@ -186,6 +207,28 @@ export function paintHanging(ctx: Ctx, x: number, top: number, shape: Hanging, c
   ctx.restore();
 }
 
+/**
+ * A drop hanging from the light at (x, top), where `comet` is the light's line. Under a flat
+ * underside - the island's, the stand-in's - this is [paintHanging] exactly. Under a round one - a
+ * camera's hole, the bottom of a waterdrop notch - the drop is drawn from as high as the line is at
+ * its sides and cut off where the inside of the line begins, so it sits on the light all the way
+ * across rather than hanging in the air under the light's lowest point.
+ */
+export function paintHangingUnder(ctx: Ctx, comet: Pill, x: number, top: number, shape: Hanging, colour: Rgb, alpha = 1): void {
+  const lift = pillLift(comet, shape.width / 2);
+  if (lift <= 0.05) {
+    paintHanging(ctx, x, top, shape, colour, alpha);
+    return;
+  }
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(comet.x - 1000, comet.y - 1000, comet.width + 2000, comet.height + 2000);
+  pillOutline(ctx, comet);
+  ctx.clip('evenodd');
+  paintHanging(ctx, x, top - lift, { ...shape, depth: shape.depth + lift }, colour, alpha);
+  ctx.restore();
+}
+
 export function paintBall(ctx: Ctx, ball: Ball, colour: Rgb, alpha = 1): void {
   ctx.save();
   ctx.fillStyle = rgba(colour, alpha);
@@ -315,6 +358,13 @@ const ICON_GLOW = 12;
 /**
  * An icon in white with a glow of its drop's colour round it, drawn once onto a canvas of its own
  * so a frame only has to place it: a shadow blurred every frame is the expensive way round.
+ *
+ * Drawn wholly in memory ([blank]) and handed to a canvas the page draws from only once it is done.
+ * On the canvases the browser chose, the bake waited on the GPU, behind everything else it had
+ * queued: on a Galaxy A13 (Android 12's WebView) it took 105-147 ms with the phone idle and
+ * 186-253 ms mid render, the frame where the first drop's icon came out, its trace showing a
+ * 41 ms read back of pixels. In memory it takes 26-35 ms either way (2026-12-04). As seen over the
+ * dark screen, the two differ by half a level on average, mostly along the glyph's anti-aliased edge.
  */
 export function bakeIcon(image: CanvasImageSource, glow: Rgb, scale: number): BakedIcon | null {
   const pad = ICON_GLOW * 1.6;
@@ -326,8 +376,8 @@ export function bakeIcon(image: CanvasImageSource, glow: Rgb, scale: number): Ba
   const tint = blank(px);
   const g = glyph.getContext('2d');
   const t = tint.getContext('2d');
-  const out = blank(px);
-  const o = out.getContext('2d');
+  const baked = blank(px);
+  const o = baked.getContext('2d');
   if (!g || !t || !o) return null;
   g.drawImage(image, pad * scale, pad * scale, ICON_SIZE * scale, ICON_SIZE * scale);
   t.drawImage(glyph, 0, 0);
@@ -339,7 +389,7 @@ export function bakeIcon(image: CanvasImageSource, glow: Rgb, scale: number): Ba
    * The glow: that coloured shape blurred, three widths of it, under the glyph. Not a canvas
    * shadow: WebKit casts a drawn SVG image's shadow off its whole rectangle, which put a solid
    * square of colour behind every icon on an iPhone. Halving an image and scaling it back up is a
-   * blur every engine draws alike, and it reads no pixels back.
+   * blur every engine draws alike, and in memory it reads nothing back from the GPU.
    */
   for (const [reach, alpha] of [
     [11, 0.75],
@@ -355,13 +405,24 @@ export function bakeIcon(image: CanvasImageSource, glow: Rgb, scale: number): Ba
   o.globalCompositeOperation = 'source-atop';
   o.fillStyle = rgba(glow, 0.14);
   o.fillRect(0, 0, px, px);
+
+  // Handed over once, so every frame draws the icon from a canvas the browser placed, as before.
+  const out = document.createElement('canvas');
+  out.width = px;
+  out.height = px;
+  const placed = out.getContext('2d');
+  if (!placed) return null;
+  placed.drawImage(baked, 0, 0);
   return { canvas: out, width: size, height: size };
 }
 
+/** A canvas kept in memory, never put on the GPU; see [bakeIcon]. */
 function blank(width: number, height = width): HTMLCanvasElement {
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, width);
   canvas.height = Math.max(1, height);
+  // Asked for first, so every later getContext('2d') on it is this one.
+  canvas.getContext('2d', { willReadFrequently: true });
   return canvas;
 }
 

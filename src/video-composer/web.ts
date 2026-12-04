@@ -56,6 +56,8 @@ import type {
   SweepMediaOptions,
   SweepMediaResult,
   SystemInsetsResult,
+  DisplayCutoutResult,
+  DeviceMemoryResult,
   ThumbnailsOptions,
   ThumbnailsResult,
   VoiceRecordingResult,
@@ -487,6 +489,19 @@ export class VideoComposerWeb extends WebPlugin implements VideoComposerPlugin {
    */
   async systemInsets(): Promise<SystemInsetsResult> {
     return { top: 0, bottom: 0 };
+  }
+
+  /** A page cannot see a screen's cutout, and a browser window on a phone is laid out clear of it. */
+  async displayCutout(): Promise<DisplayCutoutResult> {
+    return { cutouts: [] };
+  }
+
+  /**
+   * A page cannot know how much memory the machine has: `navigator.deviceMemory` is rounded to a
+   * power of two and capped, so it would call a 3 GB phone a 2 GB one. Zeros, which say so.
+   */
+  async deviceMemory(): Promise<DeviceMemoryResult> {
+    return { totalBytes: 0, availableBytes: 0, lowRamDevice: false };
   }
 
   /**

@@ -2234,6 +2234,33 @@ export interface SystemInsetsResult {
   bottom: number;
 }
 
+/** A box with no pixels in it, in CSS pixels of the WebView from its top left. */
+export interface CutoutBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface DisplayCutoutResult {
+  /**
+   * A box round every cutout the WebView is laid out under: a camera's hole, or a notch from the top
+   * edge down. Round the cutout's own outline where Android gives one (it can from Android 12), its
+   * bounding box otherwise (see `displayCutout`). Empty where there is none, or the WebView is clear
+   * of it.
+   */
+  cutouts: CutoutBox[];
+}
+
+export interface DeviceMemoryResult {
+  /** All of the phone's memory, as the system counts it: a "2 GB" phone has about 1.8 GB. 0 where it cannot be known. */
+  totalBytes: number;
+  /** What apps can have now without the system killing anything for it. 0 where it cannot be known. */
+  availableBytes: number;
+  /** Android's own mark of its smallest phones (Android Go), which ask apps to do less. */
+  lowRamDevice: boolean;
+}
+
 export interface PrepareJobInput {
   /** Clip key, `music`, or `vo:<id>`. Echoed back with the relocated URI. */
   key: string;

@@ -36,7 +36,7 @@ describe('resolveEditorHost', () => {
     const host = resolveEditorHost({
       media: stubMedia,
       render,
-      platform: { fileUrl: (uri) => `native://${uri}` },
+      platform: { fileUrl: uri => `native://${uri}` },
     });
 
     expect(host.media).toBe(stubMedia);
@@ -45,9 +45,7 @@ describe('resolveEditorHost', () => {
   });
 
   it('leaves a URL alone by default, which is what a blob URL from a file input needs', () => {
-    expect(resolveEditorHost().platform.fileUrl('blob:https://example.test/abc')).toBe(
-      'blob:https://example.test/abc',
-    );
+    expect(resolveEditorHost().platform.fileUrl('blob:https://example.test/abc')).toBe('blob:https://example.test/abc');
   });
 
   it('does nothing for a haptic, and says so without throwing', () => {
@@ -61,7 +59,7 @@ describe('resolveEditorHost', () => {
 
   it('reports no keyboard where there is no visual viewport, rather than never reporting', () => {
     const heights: number[] = [];
-    const unsubscribe = resolveEditorHost().platform.keyboard.subscribe((height) => heights.push(height));
+    const unsubscribe = resolveEditorHost().platform.keyboard.subscribe(height => heights.push(height));
 
     expect(heights).toEqual([0]);
     expect(() => unsubscribe()).not.toThrow();
@@ -79,6 +77,30 @@ describe('resolveEditorHost', () => {
     expect(resolveEditorHost().platform.measureInsets).toBeNull();
   });
 
+  it("knows no camera of its own, so the export screen keeps its stand-in, and keeps a host's bound", async () => {
+    expect(resolveEditorHost().platform.measureCutouts).toBeNull();
+    class NativePlatform {
+      private readonly boxes = [{ x: 161.42, y: 0, width: 61.16, height: 23.11 }];
+      measureCutouts(): Promise<readonly { x: number; y: number; width: number; height: number }[]> {
+        return Promise.resolve(this.boxes);
+      }
+    }
+    const measure = resolveEditorHost({ platform: new NativePlatform() }).platform.measureCutouts;
+    await expect(measure?.()).resolves.toEqual([{ x: 161.42, y: 0, width: 61.16, height: 23.11 }]);
+  });
+
+  it("knows nothing of the device's memory, so the export screen draws its whole show, and keeps a host's bound", async () => {
+    expect(resolveEditorHost().platform.measureMemory).toBeNull();
+    class NativePlatform {
+      private readonly total = 1_882_378_240;
+      measureMemory(): Promise<number | null> {
+        return Promise.resolve(this.total);
+      }
+    }
+    const measure = resolveEditorHost({ platform: new NativePlatform() }).platform.measureMemory;
+    await expect(measure?.()).resolves.toBe(1_882_378_240);
+  });
+
   it('keeps a host measurement bound to the object it came off', async () => {
     class NativePlatform {
       private readonly bars: EditorInsets = { top: 47, bottom: 24 };
@@ -92,7 +114,7 @@ describe('resolveEditorHost', () => {
     await expect(measure?.()).resolves.toEqual({ top: 47, bottom: 24 });
   });
 
-  it('turns the package\'s console output on and off with the host that asked for it', () => {
+  it("turns the package's console output on and off with the host that asked for it", () => {
     resolveEditorHost({ platform: { debug: true } });
     expect(editorDebug()).toBe(true);
 
@@ -221,7 +243,10 @@ describe('the browser sound library handing a sound to the person', () => {
   });
 
   it('names a sound with no name of its own Sound', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, blob: async () => new Blob(['RIFF']) })));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({ ok: true, status: 200, blob: async () => new Blob(['RIFF']) })),
+    );
     const downloads = watchDownloads();
 
     await browserSoundLibrary().download?.({ ...SOUND, fileName: '' });
@@ -313,14 +338,14 @@ describe('the browser media host reading a source that has only a path', () => {
     return opened;
   }
 
-  it('measures it through Capacitor\'s local server', async () => {
+  it("measures it through Capacitor's local server", async () => {
     const opened = videosOpen(2.5);
 
     await expect(browserMediaHost().probeDuration({ key: 'a', fileName: 'a.mp4', sourcePath: PATH })).resolves.toBe(2500);
     expect(opened).toEqual([SERVED]);
   });
 
-  it('cuts its frames through Capacitor\'s local server', async () => {
+  it("cuts its frames through Capacitor's local server", async () => {
     const opened = videosOpen(null);
 
     await browserMediaHost().thumbnails({ source: { key: 'a', fileName: 'a.mp4', sourcePath: PATH }, timesMs: [0], maxHeight: 160, precise: false });
@@ -430,7 +455,7 @@ describe('the audio picker in a Capacitor app on iOS', () => {
     vi.restoreAllMocks();
   });
 
-  it('reads the kit\'s copy into an object URL typed as the picker said, as the file input would answer', async () => {
+  it("reads the kit's copy into an object URL typed as the picker said, as the file input would answer", async () => {
     nativePromise.mockResolvedValue({ cancelled: false, uri: COPY, fileName: 'qa-sample.m4a', mimeType: 'audio/x-m4a' });
     // What Capacitor's local server really answers for a whole sound: no HTTP status at all.
     const read = vi.fn().mockResolvedValue({ ok: false, status: 0, blob: async () => new Blob(['sound']) });
@@ -443,7 +468,7 @@ describe('the audio picker in a Capacitor app on iOS', () => {
     expect(picked).toEqual({ uri: expect.stringMatching(/^blob:/), fileName: 'qa-sample.m4a', sourceDurationMs: 12500 });
     expect(read).toHaveBeenCalledWith(SERVED);
     // The type goes with the bytes, because a render names its staged copy after it.
-    expect(minted.map((blob) => blob.type)).toEqual(['audio/x-m4a']);
+    expect(minted.map(blob => blob.type)).toEqual(['audio/x-m4a']);
     // One question of the bridge: the copy is read once and then left for the next pick or the
     // plugin's next load to delete.
     expect(nativePromise).toHaveBeenCalledTimes(1);
@@ -459,7 +484,7 @@ describe('the audio picker in a Capacitor app on iOS', () => {
    * iPhone's `probe` answers for this file: `Thumbnailer.probe` reads a file with no video to its
    * audio track's end, as the render does (see `composerLength` in defaults.ts).
    */
-  it('hands on the length the composer answers over the element\'s own', async () => {
+  it("hands on the length the composer answers over the element's own", async () => {
     installBridge('ios', nativePromise, ['retainMedia', 'pickAudioFile', 'stageRenderInput', 'probe']);
     nativePromise.mockImplementation(async (_plugin: string, method: string) =>
       method === 'pickAudioFile'
@@ -475,7 +500,7 @@ describe('the audio picker in a Capacitor app on iOS', () => {
     expect(nativePromise).toHaveBeenCalledWith('VideoComposer', 'probe', { uri: COPY });
   });
 
-  it('falls back on the element\'s length when the composer cannot read the copy', async () => {
+  it("falls back on the element's length when the composer cannot read the copy", async () => {
     installBridge('ios', nativePromise, ['retainMedia', 'pickAudioFile', 'stageRenderInput', 'probe']);
     nativePromise.mockImplementation(async (_plugin: string, method: string) => {
       if (method === 'pickAudioFile') return { cancelled: false, uri: COPY, fileName: 'qa-sample.m4a', mimeType: 'audio/x-m4a' };
@@ -552,7 +577,7 @@ describe('the audio picker in a Capacitor app on iOS', () => {
    * `pickAudioFile` would leave the pick, and the editor's busy state, waiting for good. The header
    * the method is looked up in is the plugin's own: another plugin's method of the same name is not it.
    */
-  it('gives an iOS build without the kit\'s picker the file input, rather than a call nothing answers', async () => {
+  it("gives an iOS build without the kit's picker the file input, rather than a call nothing answers", async () => {
     const headers = installBridge('ios', nativePromise, ['retainMedia', 'stageRenderInput']);
     headers.push({ name: 'SomeOtherPlugin', methods: [{ name: 'pickAudioFile', rtype: 'promise' }] });
     const picked = browserMediaHost().pickAudio();
@@ -733,7 +758,7 @@ function installBridge(
   nativePromise: ReturnType<typeof vi.fn>,
   methods: readonly string[] = ['retainMedia', 'pickAudioFile', 'stageRenderInput'],
 ): PluginHeader[] {
-  const headers: PluginHeader[] = [{ name: 'VideoComposer', methods: methods.map((name) => ({ name, rtype: 'promise' })) }];
+  const headers: PluginHeader[] = [{ name: 'VideoComposer', methods: methods.map(name => ({ name, rtype: 'promise' })) }];
   (globalThis as { Capacitor?: unknown }).Capacitor = {
     getPlatform: () => platform,
     convertFileSrc: (path: string) => path.replace('file://', 'capacitor://localhost/_capacitor_file_'),

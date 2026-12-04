@@ -11,6 +11,7 @@ import { installEditorFonts } from '../../host/fonts';
 import {
   RenderFailedError,
   type EditorCancelReason,
+  type EditorCutout,
   type EditorInsets,
   type EditorSnapshot,
   type EditorSource,
@@ -28,6 +29,7 @@ import { EditorConfirm, leaveQuestion, RENDER_UNAVAILABLE, renderFailed } from '
 import { EXPANDED_COLUMN, EXPANDED_SHEET, SheetDragger, type SheetSlot } from './sheet-drag';
 import { RingPicture } from './export-ring-picture';
 import { ExportShow } from './export-show';
+import { dripOrder, postDripKinds, wantsLightShow } from './export-show-model';
 import { canExpand, formatClock, shellLayout } from './shell-layout';
 
 /**
@@ -238,6 +240,11 @@ export class VeEditor {
    * its insets at once and the measurement only confirms them.
    */
   private readonly insetsByHeight = new Map<number, EditorInsets>();
+  /** Where the phone's camera is cut out of the screen, as the host last said; see [measureCutouts]. */
+  private cutouts: readonly EditorCutout[] = [];
+  private cutoutTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Whether the device is short of memory for the export screen's whole show; see [measureMemory]. */
+  private lightShow = false;
 
   /* ========================================================================================= */
   /* Life                                                                                      */
@@ -293,6 +300,11 @@ export class VeEditor {
       void this.measureSystemBars();
       window.addEventListener('resize', this.onWindowResize);
     }
+    if (host.platform.measureCutouts) {
+      void this.measureCutouts();
+      window.addEventListener('resize', this.onCutoutResize);
+    }
+    void this.measureMemory();
 
     /*
      * On the window rather than on this element, because the editor is a full screen element and
@@ -425,6 +437,9 @@ export class VeEditor {
     this.unwatchChange?.();
     this.unwatchChange = null;
     window.removeEventListener('resize', this.onWindowResize);
+    window.removeEventListener('resize', this.onCutoutResize);
+    if (this.cutoutTimer) clearTimeout(this.cutoutTimer);
+    this.cutoutTimer = null;
     window.removeEventListener('keydown', this.onKeyDown);
     document.removeEventListener('visibilitychange', this.onAppHidden);
     document.removeEventListener('pause', this.onAppHidden);
@@ -581,6 +596,54 @@ export class VeEditor {
     this.el.style.setProperty('--ve-safe-bottom', `${Math.ceil(Math.max(0, bottom))}px`);
     // The island is found from the safe area, so a measurement that lands mid show moves it.
     this.show?.measure();
+  }
+
+  /**
+   * The window changed size: the WebView may have moved out from under the camera (the same flags
+   * that move the system bars), or the phone turned. Asked at once and again once it has settled,
+   * as the insets are.
+   */
+  private readonly onCutoutResize = (): void => {
+    void this.measureCutouts();
+    if (this.cutoutTimer) clearTimeout(this.cutoutTimer);
+    this.cutoutTimer = setTimeout(() => void this.measureCutouts(), INSET_SETTLE_MS);
+  };
+
+  /**
+   * Where the phone's camera is cut out of the screen, for the export screen's light to run round
+   * the camera itself ([ExportShow.setCutouts]). A host that cannot say leaves the show its
+   * stand-in, and so does one that fails: the show is the same either way, only its light's place
+   * differs.
+   */
+  private async measureCutouts(): Promise<void> {
+    const measure = this.store.host.platform.measureCutouts;
+    if (!measure) return;
+    try {
+      const cutouts = await measure();
+      if (this.destroyed) return;
+      this.cutouts = Array.isArray(cutouts) ? cutouts : [];
+      this.show?.setCutouts(this.cutouts);
+    } catch (error) {
+      debugWarn('[ve-editor] measureCutouts failed', error);
+    }
+  }
+
+  /**
+   * How much memory the device has, asked once as the editor opens: a device with too little for the
+   * export screen's whole show gets the light one ([wantsLightShow]), which holds the post still in
+   * the ring ([playInRing]) and draws the canvas at CSS pixels. A host that cannot say, or one that
+   * fails, leaves the whole show.
+   */
+  private async measureMemory(): Promise<void> {
+    const measure = this.store.host.platform.measureMemory;
+    if (!measure) return;
+    try {
+      const total = await measure();
+      if (this.destroyed) return;
+      this.lightShow = wantsLightShow(total);
+    } catch (error) {
+      debugWarn('[ve-editor] measureMemory failed', error);
+    }
   }
 
   /* ========================================================================================= */
@@ -961,14 +1024,15 @@ export class VeEditor {
   /**
    * Plays the post for the ring: from the top, in silence, and round again whenever it reaches the
    * end - the player starts over from the top when asked to play there. Called in the tap, because a
-   * WebView starts a video only from one. Less motion asked for, the ring keeps a still instead.
+   * WebView starts a video only from one. Less motion asked for, or the light show on a device short
+   * of memory ([measureMemory]), the ring keeps a still instead.
    *
    * Tapped before the preview has set itself up, there is no player yet for the tap to start: it is
    * started once the preview has a picture to give the ring, which it has from the moment it has a
    * player ([pictureForRing]).
    */
   private playInRing(): void {
-    if (this.ringPlay || reducedMotion()) return;
+    if (this.ringPlay || reducedMotion() || this.lightShow) return;
     const store = this.store;
     const from = store.playheadMs.value;
     store.heldAtMs.value = from;
@@ -1010,11 +1074,20 @@ export class VeEditor {
     const show = new ExportShow(
       { screen: this.exportScreen, canvas: this.showCanvas },
       { title: EXPORT_TITLE, hint: EXPORT_HINT },
-      { reducedMotion: reducedMotion() },
+      // The drops are what the post has on its timeline, so a post with no music drips no note.
+      {
+        reducedMotion: reducedMotion(),
+        cutouts: this.cutouts,
+        order: dripOrder(postDripKinds(this.store.manifest.peek())),
+        ...(this.lightShow ? { maxScale: 1 } : {}),
+      },
     );
     this.show = show;
     show.setProgress(this.renderProgress);
     show.start();
+    // Asked again as the show starts: the light is where the camera was last said to be, and an
+    // answer that differs (the WebView moved since) moves it within the first frames.
+    void this.measureCutouts();
     void this.pictureForRing(show);
   }
 
