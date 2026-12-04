@@ -573,124 +573,83 @@
 /* ------------------------------------------------------------------------------------ export */
 
 /*
- * The page the video is built on. Opaque and on the export tokens rather than a dim layer over the
- * editor, because it is a screen of its own: the one the host's finished video page follows, and
- * the same colour as it. Absolute over the host rather than fixed, so an editor placed in part of a
- * page covers only its own part.
+ * The screen the video is built on. The editor stays under it, dimmed to 8% (the show's DIM), and
+ * the show is drawn over it on one canvas: the light round the island, the drops, the ring and the
+ * words. Absolute over the host rather than fixed, so an editor placed in part of a page covers
+ * only its own part. The padding is the safe area, which the show reads back to find the island.
+ * The veil's strength is the show's to set, because a cancel ends by lifting it.
  */
 .ve__export {
   position: absolute;
   inset: 0;
   z-index: 20;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
   box-sizing: border-box;
   padding: var(--ve-safe-top) 16px var(--ve-safe-bottom);
-  background: var(--ve-export-bg);
-  color: var(--ve-export-text);
-}
-
-/* The row the back arrow sits in, the same height as a host's toolbar so the arrow does not jump
-   when the finished video's page replaces this one. */
-.ve__export-bar {
-  display: flex;
-  align-items: center;
-  align-self: stretch;
-  flex: 0 0 56px;
-}
-
-.ve__export-back {
-  display: grid;
-  place-items: center;
-  width: 44px;
-  height: 44px;
-  margin-left: -6px;
-  padding: 0;
-  border: 0;
-  border-radius: 50%;
-  background: transparent;
-  color: inherit;
-  font-size: 24px;
-  cursor: pointer;
-}
-
-.ve__export-back:focus-visible {
-  outline: 2px solid currentColor;
-  outline-offset: 2px;
-}
-
-/*
- * The still, at a size a phone reads as a thumbnail: two thirds of the screen's width tall, or less
- * on a short screen, and the width that follows from the post's own shape - capped, so a landscape
- * post comes out wide rather than off the edge. `--ve-export-still-h` is the one number to change,
- * and the host's page after this one uses the same rule so the video lands where the still was.
- */
-.ve__export-still {
-  --ve-export-w-px: 9;
-  --ve-export-h-px: 16;
-  --ve-export-still-h: min(65vw, 40vh);
-
-  position: relative;
-  flex: 0 0 auto;
-  width: min(100%, calc(var(--ve-export-still-h) * var(--ve-export-w-px) / var(--ve-export-h-px)));
-  aspect-ratio: var(--ve-export-w-px) / var(--ve-export-h-px);
-  margin-top: clamp(16px, 11vh, 110px);
   overflow: hidden;
-  border-radius: 10px;
-  /* What shows when there is no picture to copy: a post with no video on it. */
-  background: var(--ve-raised);
+  background: rgba(0, 0, 0, var(--ve-export-veil, 0.92));
+  color: #fff;
 }
 
-/* Focused as the screen opens, so a reader starts on the progress; it is not a control, so the
-   focus is not drawn. */
-.ve__export-still:focus {
-  outline: none;
-}
-
-.ve__export-picture {
+.ve__export-show {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
   height: 100%;
+  pointer-events: none;
 }
 
 /*
- * Over the part of the post still to be built, drawn back to the right as the figure climbs. A
- * `scaleX` from the right-hand edge rather than a changing `left`, so each step of progress is a
- * compositor change and not a layout; this is a leaf with nothing fixed under it, which is the
- * exception the top of this file allows a transform.
+ * The progress for a screen reader, over the place the show draws its words and figure. Focused as
+ * the screen opens, so a reader starts on it; it is not a control, so the focus is not drawn.
  */
-.ve__export-wash {
+.ve__export-words {
   position: absolute;
-  inset: 0;
-  background: var(--ve-export-wash);
-  transform-origin: right center;
-  transition: transform 0.3s linear;
+  left: 16px;
+  right: 16px;
+  top: calc(var(--ve-export-ring-y, 40%) + 98px);
+  height: 94px;
 }
 
-.ve__export-pct {
-  position: absolute;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  color: #fff;
-  font-size: clamp(24px, 8vw, 36px);
-  font-weight: 800;
-  font-variant-numeric: tabular-nums;
-  /* White on the customer's own footage, so it carries its own contrast rather than trusting it. */
-  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
+.ve__export-words:focus {
+  outline: none;
 }
 
+/* Drawn by the show; here only to be read out. */
 .ve__export-hint {
-  margin: auto 0 clamp(24px, 18vh, 160px);
-  font-size: 13px;
-  line-height: 1.4;
-  text-align: center;
-  color: var(--ve-export-dim);
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .ve__export-wash {
-    transition: none;
-  }
+/*
+ * The way out of a render, a capsule low on the screen as the post has it: its middle 56 points
+ * over the home indicator. It fades in once the ring has opened (`--ve-export-cancel`, from the
+ * show), and is the same button for a screen reader all along.
+ */
+.ve__export-cancel {
+  position: absolute;
+  left: calc(50% - 50px);
+  bottom: calc(var(--ve-safe-bottom) + 38.6px);
+  width: 100px;
+  height: 35.3px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  opacity: var(--ve-export-cancel, 0);
+}
+
+.ve__export-cancel:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
 }

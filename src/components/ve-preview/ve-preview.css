@@ -158,6 +158,23 @@
 }
 
 /*
+ * The picture as it was, laid over the picture while the post plays out of sight (the export
+ * screen's ring): the same box, its own pixels. Shown and hidden by the component.
+ */
+.pv__held {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.pv__held[hidden] {
+  display: none;
+}
+
+/*
  * The Focus sheet's outlines of the subjects and their numbers (`SubjectOverlay`): the frame's size,
  * drawn in its own pixels, and touched through the frame's gestures like every other piece of chrome.
  */

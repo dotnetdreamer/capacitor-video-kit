@@ -998,6 +998,16 @@ export class EditorStore {
   readonly playing = signal(false);
   /** Set while a voiceover take is being recorded: where it started. */
   readonly recordingFromMs = signal<number | null>(null);
+  /**
+   * Set while the post plays where the customer does not see it as the editor - in the export
+   * screen's ring - and the editor behind that screen holds still: the moment the playhead was at
+   * when it began, which everything the customer sees of the editor goes on showing. The preview's
+   * picture and layers, the timeline and the clock stand there, as they would with nothing playing,
+   * while the player moves on. Nothing is heard, exactly as under a voiceover take: the clips
+   * silenced, the music, takes and sounds held, the audio session left alone (see [clipsSilenced]
+   * and the player's sound lanes and mixer).
+   */
+  readonly heldAtMs = signal<number | null>(null);
   private player: EditorPlayer | null = null;
 
   /* -- layer bitmaps ----------------------------------------------------------------------- */
@@ -1040,6 +1050,11 @@ export class EditorStore {
 
   attachPlayer(player: EditorPlayer | null): void {
     this.player = player;
+  }
+
+  /** Whether a preview is attached to play the post. Until one is, [play] has nothing to start. */
+  get hasPlayer(): boolean {
+    return this.player !== null;
   }
 
   newId(prefix: string): string {

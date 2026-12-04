@@ -798,6 +798,21 @@ export interface EditorSnapshot {
 export interface VideoEditorResult extends EditorSnapshot {
   /** Absent when there was nothing to render. A single untouched clip is not re-encoded. */
   stitched?: EditorSource;
+  /**
+   * Where the export screen's ticked disc was as the screen handed over: a host whose next screen
+   * shows the video can grow the video out of the disc rather than cut to it. Only after a render
+   * whose screen played its ending.
+   */
+  handOver?: ExportHandOver;
+}
+
+/** The export screen's last picture, a ticked disc: its middle and size in the viewport's pixels. */
+export interface ExportHandOver {
+  readonly x: number;
+  readonly y: number;
+  readonly radius: number;
+  /** Its colour, as CSS. */
+  readonly colour: string;
 }
 
 /**
