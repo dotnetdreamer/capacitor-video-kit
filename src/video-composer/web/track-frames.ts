@@ -46,6 +46,90 @@ export const STEPPED_FPS = 15;
 /** A run stopped by its caller. */
 export class TrackStoppedError extends Error {}
 
+/**
+ * How near the end of a stretch, in frames, its frames start being taken the moment they are decoded.
+ * mediabunny decodes ahead of whoever takes its frames - eight waiting at most while any are, and about ten
+ * more inside the decoder on the phones measured - so its decoder reaches the end of a stretch, and is
+ * flushed and closed, with that many still to be taken. Forty-eight is well past the two together.
+ */
+export const EAGER_FRAMES = 48;
+
+/** How many frames are taken ahead of the caller while the end of the stretch is further off than that. */
+export const READ_AHEAD = 4;
+
+/** What [readAhead]'s `take` answers for an item before the stretch: not one of its frames, and it goes on. */
+export const SKIP: unique symbol = Symbol('skip');
+
+/**
+ * The frames `items` hand over, each made what the caller is given by `take` as it comes and queued for the
+ * caller: [READ_AHEAD] of them at most while `take` says the stretch's end is still far off, and every one the
+ * moment it comes once it says the end is near. `take` answers [SKIP] for an item before the stretch, and null
+ * for one past it, which ends it.
+ *
+ * In Android System WebView 157 a decoded frame the page still holds when its decoder is flushed or closed
+ * is drawn with another frame's picture: on a Redmi 9A, a Galaxy A13 and an N55 the last five to seven frames
+ * of every stretch a run read forward were pictures from before them, so a sticker on a face stood still for
+ * the last fifth of a second of the clip, up to 85 px off at 1080p. mediabunny flushes and closes the decoder
+ * the moment the stretch's last packet is in, while the frames a slow caller has yet to take are still
+ * waiting in its queue - and a run is a slow caller, following one frame while it reads the next. Taken here
+ * the moment they come, none of them is waiting when the decoder lets go.
+ */
+export async function* readAhead<W, T>(items: AsyncIterable<W>, take: (item: W) => { frame: T; near: boolean } | typeof SKIP | null, signal: AbortSignal): AsyncGenerator<T> {
+  const ready: T[] = [];
+  // Written by the taking below and read by the caller's side, so held in an object rather than narrowed away.
+  const state: { done: boolean; failure: { error: unknown } | null; leaving: boolean } = { done: false, failure: null, leaving: false };
+  let wakeCaller: (() => void) | null = null;
+  let wakeTaking: (() => void) | null = null;
+  const callerWakes = (): void => {
+    const wake = wakeCaller;
+    wakeCaller = null;
+    wake?.();
+  };
+  const takingWakes = (): void => {
+    const wake = wakeTaking;
+    wakeTaking = null;
+    wake?.();
+  };
+  const taking = (async () => {
+    try {
+      for await (const item of items) {
+        if (state.leaving) break;
+        const taken = take(item);
+        if (taken === SKIP) continue;
+        if (taken === null) break;
+        ready.push(taken.frame);
+        callerWakes();
+        while (!taken.near && !state.leaving && ready.length >= READ_AHEAD) await new Promise<void>(resolve => (wakeTaking = resolve));
+        if (state.leaving) break;
+      }
+    } catch (error) {
+      state.failure = { error };
+    } finally {
+      state.done = true;
+      callerWakes();
+    }
+  })();
+  try {
+    for (;;) {
+      if (signal.aborted) throw new TrackStoppedError('stopped');
+      if (ready.length > 0) {
+        const frame = ready.shift()!;
+        takingWakes();
+        yield frame;
+        continue;
+      }
+      if (state.failure) throw state.failure.error;
+      if (state.done) return;
+      await new Promise<void>(resolve => (wakeCaller = resolve));
+    }
+  } finally {
+    // Let go of early, or done: the taking stops at its next frame, and lets go of the decoder as it does.
+    state.leaving = true;
+    takingWakes();
+    await taking;
+  }
+}
+
 /** Opens `uri` for tracking: WebCodecs where the file decodes that way, the `<video>` element otherwise. */
 export async function openTrackFrames(uri: string, maxEdge = TRACK_EDGE): Promise<TrackFrameSource> {
   try {
@@ -117,6 +201,8 @@ async function openDecoded(uri: string, maxEdge: number): Promise<TrackFrameSour
     }
     const size = workingSize(shown.width, shown.height, maxEdge);
     const durationMs = (await input.computeDuration().catch(() => 0)) * 1000;
+    // Where the video itself ends, which a stretch running on past it ends at - and its decoder is flushed at.
+    const videoEndMs = (await track.computeDuration().catch(() => 0)) * 1000;
     const sink = new CanvasSink(track, { width: size.width, height: size.height, fit: 'fill', poolSize: 2 });
     const ctx = readbackCanvas(size.width, size.height);
     return {
@@ -124,18 +210,24 @@ async function openDecoded(uri: string, maxEdge: number): Promise<TrackFrameSour
       height: size.height,
       aspect: shown.width / shown.height,
       durationMs,
-      async *frames(fromMs: number, toMs: number, signal: AbortSignal): AsyncGenerator<TrackFrame> {
+      frames(fromMs: number, toMs: number, signal: AbortSignal): AsyncGenerator<TrackFrame> {
+        const lastMs = videoEndMs > 0 ? Math.min(toMs, videoEndMs) : toMs;
         // From a little before, so the frame already on screen at `fromMs` is read too, whatever the
-        // sink counts as a frame's start.
-        for await (const wrapped of sink.canvases(Math.max(0, fromMs - 100) / 1000, (toMs + 1) / 1000)) {
-          if (signal.aborted) throw new TrackStoppedError('stopped');
-          const start = wrapped.timestamp * 1000;
-          const end = start + Math.max(1, wrapped.duration * 1000);
-          if (end <= fromMs) continue;
-          if (start > toMs) break;
-          ctx.drawImage(wrapped.canvas, 0, 0);
-          yield { timeMs: Math.max(start, 0), luma: lumaOf(ctx, size.width, size.height) };
-        }
+        // sink counts as a frame's start. Each is read to grey as it comes: see [readAhead].
+        const canvases = sink.canvases(Math.max(0, fromMs - 100) / 1000, (toMs + 1) / 1000);
+        return readAhead(
+          canvases,
+          wrapped => {
+            const start = wrapped.timestamp * 1000;
+            const length = Math.max(1, wrapped.duration * 1000);
+            const end = start + length;
+            if (end <= fromMs) return SKIP;
+            if (start > toMs) return null;
+            ctx.drawImage(wrapped.canvas, 0, 0);
+            return { frame: { timeMs: Math.max(start, 0), luma: lumaOf(ctx, size.width, size.height) }, near: lastMs - end <= EAGER_FRAMES * length };
+          },
+          signal,
+        );
       },
       close: () => input.dispose(),
     };
