@@ -1,0 +1,80 @@
+/*
+ * The editor's export screen (`.ve__export` in ve-editor.css), for a host that builds a video outside
+ * the editor. Fixed over the whole viewport rather than absolute over a box, because the show finds
+ * the phone's camera from the viewport's top: a host that wants it over part of a page sets `position`
+ * on the element. The veil, the Cancel button's fade and the ring's height are the show's to write
+ * (`--ve-export-*`); the safe area is the host's measurement once it arrives, `env()` until then.
+ */
+:host {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: block;
+}
+
+.screen {
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  padding: var(--ve-safe-top, env(safe-area-inset-top, 0px)) 16px var(--ve-safe-bottom, env(safe-area-inset-bottom, 0px));
+  overflow: hidden;
+  background: rgba(0, 0, 0, var(--ve-export-veil, 0.92));
+  color: #fff;
+}
+
+.show {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+/* The progress for a screen reader, over the place the show draws its words and figure. Focused as the screen opens. */
+.words {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  top: calc(var(--ve-export-ring-y, 40%) + 98px);
+  height: 94px;
+}
+
+.words:focus {
+  outline: none;
+}
+
+/* Drawn by the show; here only to be read out. */
+.hint {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+/* The way out of a render, low on the screen; it fades in once the ring has opened (`--ve-export-cancel`). */
+.cancel {
+  position: absolute;
+  left: calc(50% - 50px);
+  bottom: calc(var(--ve-safe-bottom, env(safe-area-inset-bottom, 0px)) + 38.6px);
+  width: 100px;
+  height: 35.3px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  opacity: var(--ve-export-cancel, 0);
+}
+
+.cancel:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
