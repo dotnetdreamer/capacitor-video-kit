@@ -571,6 +571,11 @@ data class ProbedInput(
      * to a render input has no extension to guess one from. Null for a video.
      */
     val imageMimeType: String? = null,
+    /**
+     * The file's sound as Media3 decodes it - where each frame starts and the encoder's priming - for
+     * an AAC sound in an MP4 whose sound some clip plays; null for anything else. See [AudioFrames].
+     */
+    val audioFrames: AudioFrames? = null,
 )
 
 /** Thrown by the parser; the plugin turns it into `invalid_spec:<path>`. */

@@ -479,9 +479,11 @@ class RenderPlanTest {
 
     @Test
     fun `a spec with no layers plans the single-sequence composition`() {
-        val plan = RenderPlan.build(spec(listOf(clip("a"))), mapOf("file:///a.mp4" to probe(2_000)))
+        val plan = RenderPlan.build(spec(listOf(clip("a"))), mapOf("file:///a.mp4" to probe(2_000, hasAudio = false)))
         assertTrue(plan.tracks.isEmpty())
         assertTrue(plan.singleSequence)
+        // A clip's sound is a sequence of its own beside the pictures, so a post anybody hears is two.
+        assertFalse(RenderPlan.build(spec(listOf(clip("a"))), mapOf("file:///a.mp4" to probe(2_000))).singleSequence)
         // The base track's clips are drawn into the output frame, which is what every clip did
         // before layers existed and is the whole of what "absent means exactly today" buys.
         assertEquals(720, plan.clips[0].frame.width)
@@ -552,11 +554,12 @@ class RenderPlanTest {
                 listOf(clip("a", outMs = 3_000)),
                 tracks = listOf(track(listOf(clip("b", outMs = 2_000)), startMs = 5_000)),
             ),
-            mapOf("file:///a.mp4" to probe(3_000), "file:///b.mp4" to probe(2_000)),
+            mapOf("file:///a.mp4" to probe(3_000, hasAudio = false), "file:///b.mp4" to probe(2_000)),
         )
         // A layer with no room shows nothing anywhere, so it buys a decoder and a compositor input
         // for nothing. Dropping it puts the render back on the single-sequence path it would have
-        // taken had the manifest never mentioned the layer.
+        // taken had the manifest never mentioned the layer - for a base nobody hears, the one post
+        // that is a single sequence.
         assertTrue(plan.tracks.isEmpty())
         assertTrue(plan.singleSequence)
     }
@@ -1188,6 +1191,32 @@ class RenderPlanTest {
         assertEquals(11_800_000L, nearEndItems[0].outUs)
     }
 
+    /** A 12 s ffmpeg AAC at 48 kHz as the probe reads it: a frame every 1024 samples, 1024 of priming. */
+    private val aacFrames = AudioFrames(LongArray(563) { it * 1_024L * 1_000_000L / 48_000L }, primingUs = 21_333L)
+
+    @Test
+    fun `a section trimmed inside its file is decoded from a whole frame ahead of it, the rest skipped`() {
+        val inside = Music("file:///m.m4a", 0, 2_000, 5_000, 1f, loop = true, fadeInMs = 0, fadeOutMs = 0)
+        val plan = RenderPlan.build(
+            spec(listOf(clip("a", outMs = 9_000)), audio = Audio(true, 1f, inside, emptyList())),
+            mapOf("file:///a.mp4" to probe(9_000), "file:///m.m4a" to probe(12_000).copy(audioFrames = aacFrames)),
+        )
+        for (item in plan.music!!.items) {
+            // The frames are stamped the priming ahead of the sound, so 2 s of it is 2.021 s on them;
+            // a tenth of a second and three frames before that is the frame at 1.920 s, the 90th.
+            assertEquals(2_000_000L, item.inUs)
+            assertEquals(1_920_000L, item.decodeFromUs)
+            assertEquals(101_333L, item.skipUs)
+            // Decoded past the end like any section cut short of its file, the priming counted in.
+            assertEquals(5_000_000L + 21_333L + RenderPlan.DECODE_PAST_US, item.decodeEndUs)
+        }
+        // A file nobody read the frames of is decoded from the section's start, as it always was.
+        for (item in musicPlan(inside, videoMs = 9_000, trackMs = 12_000).music!!.items) {
+            assertEquals(item.inUs, item.decodeFromUs)
+            assertEquals(0L, item.skipUs)
+        }
+    }
+
     /*
      * Music at a speed. The section is still a stretch of the FILE - inUs..outUs, and the phase a place
      * in it - while every length a pass is laid at is on the OUTPUT: the file's divided by the speed.
@@ -1299,10 +1328,15 @@ class RenderPlanTest {
         assertEquals("file:///v1.m4a", items[0].uri)
         assertEquals(1_000_000L, items[0].gapBeforeUs)
         assertEquals(1_500_000L, items[0].clipEndUs)
+        // The whole of the first take plays, so it is decoded to the end of its file: clipped at its
+        // own length, it lost its last frame to the priming and ended on silence.
+        assertEquals(C.TIME_END_OF_SOURCE, items[0].decodeEndUs)
         // Second take starts at 5 s, i.e. 2.5 s after the first one ended.
         assertEquals(2_500_000L, items[1].gapBeforeUs)
-        // ...and is cut at the six-second mark rather than running past the video.
+        // ...and is cut at the six-second mark rather than running past the video, decoded past the
+        // cut so that the builder holds it there on the sample.
         assertEquals(1_000_000L, items[1].clipEndUs)
+        assertEquals(1_000_000L + RenderPlan.DECODE_PAST_US, items[1].decodeEndUs)
     }
 
     @Test
@@ -1757,10 +1791,13 @@ class RenderPlanTest {
     @Test
     fun `a post with a transition is never a single sequence`() {
         // The tails are a sequence of their own, so Transformer's own progress stops being invertible.
-        assertFalse(RenderPlan.build(lowered(), tenSeconds).singleSequence)
+        val silent = mapOf("file:///a.mp4" to probe(10_000, hasAudio = false), "file:///b.mp4" to probe(10_000, hasAudio = false))
+        assertFalse(RenderPlan.build(lowered(), silent).singleSequence)
         val cut = spec(listOf(clip("a", outMs = 1_500), clip("b")))
-        assertTrue(RenderPlan.build(cut, tenSeconds).singleSequence)
-        assertTrue(RenderPlan.build(cut, tenSeconds).tails.isEmpty())
+        assertTrue(RenderPlan.build(cut, silent).singleSequence)
+        assertTrue(RenderPlan.build(cut, silent).tails.isEmpty())
+        // Nor is a post whose clips have sound, transitions or none: that sound is a sequence too.
+        assertFalse(RenderPlan.build(cut, tenSeconds).singleSequence)
     }
 
     @Test

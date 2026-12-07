@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
 import android.view.View
@@ -277,6 +278,26 @@ class VideoComposerPlugin : Plugin() {
                 }
                 probes[clip.uri] = info.toProbedInput()
             }
+            // Where each played sound's frames start and how much priming it has, so that a clip's
+            // sound starts on its own first sample (see [AudioFrames]). Only for a file some clip
+            // actually plays the sound of: one nobody hears is never decoded for its sound at all.
+            val heard = (spec.clips + tails + spec.tracks.flatMap { it.clips })
+                .filter { !it.image && !it.muted && !spec.audio.originalMuted && it.volume * spec.audio.originalVolume > 0f }
+                .map { it.uri }
+                .toSet()
+            val framesStartedMs = SystemClock.elapsedRealtime()
+            var framesRead = 0
+            for (uri in heard) {
+                val probe = probes[uri] ?: continue
+                if (!probe.hasAudio) continue
+                AudioFramesProbe.read(appContext, uri)?.let {
+                    probes[uri] = probe.copy(audioFrames = it)
+                    framesRead++
+                }
+            }
+            if (heard.isNotEmpty()) {
+                Log.i(TAG, "audio frames: $framesRead of ${heard.size} sources in ${SystemClock.elapsedRealtime() - framesStartedMs} ms")
+            }
             // Every focused clip's subject track, read whole and every frame decoded now: one that
             // cannot be read fails the post here, naming the clip, as footage that cannot be read
             // does - and the render never meets a damaged frame half way through. After the footage,
@@ -318,6 +339,10 @@ class VideoComposerPlugin : Plugin() {
                     // proceeds with the manifest's own numbers.
                     Log.w(TAG, "could not probe audio $uri: ${e.message}")
                     continue
+                }
+                // Its frames too, so a pass trimmed to start inside the file starts on its sample.
+                AudioFramesProbe.read(appContext, uri)?.let { frames ->
+                    probes[uri] = probes.getValue(uri).copy(audioFrames = frames)
                 }
             }
 

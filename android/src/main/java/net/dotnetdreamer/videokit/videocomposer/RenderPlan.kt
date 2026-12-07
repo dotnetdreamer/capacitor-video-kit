@@ -30,7 +30,10 @@ class RenderPlan private constructor(
      * stretched, and the start of the black tail for one somebody has.
      */
     val baseUs: Long,
-    /** False when every clip's sound is gone, which lets the video sequence skip audio entirely. */
+    /**
+     * False when every base clip's sound is gone, which leaves the base's sound sequence out
+     * altogether: the base's pictures are a sequence of their own either way.
+     */
     val videoSeqHasAudio: Boolean,
     /**
      * The extra video layers, bottom to top, and only the ones that show something. EMPTY IS THE
@@ -134,6 +137,14 @@ class RenderPlan private constructor(
          * keeps their effect chains the ones they always were.
          */
         val zoomed: Boolean = false,
+        /**
+         * The source's sound as Media3 decodes it, from its probe, for the builder to start this
+         * clip's sound on its own first sample (see [AudioFrames.cut]); null when the probe could not
+         * read it, and for a clip whose sound is not played.
+         */
+        val audioFrames: AudioFrames? = null,
+        /** How long the source is, as its probe measured it, or null when it could not say. */
+        val sourceEndUs: Long? = null,
     ) {
 
         /**
@@ -402,6 +413,13 @@ class RenderPlan private constructor(
          * [lengthUs] either way.
          */
         val varispeed: Boolean = false,
+        /**
+         * Where Media3 is told to start DECODING: [inUs] itself unless the file's frames were read, and
+         * then the top of the file or the start of a whole frame ahead of [inUs] - see [AudioFrames.cut].
+         */
+        val decodeFromUs: Long = inUs,
+        /** How much of what the pass decodes comes before [inUs], and is thrown away first. */
+        val skipUs: Long = 0L,
     )
 
     data class MusicPlan(
@@ -414,9 +432,20 @@ class RenderPlan private constructor(
     data class VoiceItem(
         val gapBeforeUs: Long,
         val uri: String,
-        /** Clip the take here so a slightly long m4a cannot extend the composition. */
+        /**
+         * How long the take plays, from the top of its file: the builder holds it to exactly this, so
+         * a slightly long m4a cannot extend the composition.
+         */
         val clipEndUs: Long,
         val level: Float,
+        /**
+         * Where Media3 is told to stop decoding the take, as for a pass of music
+         * ([MusicItem.decodeEndUs]): the end of the file when the take runs to it, which drops the
+         * file's padding and keeps its last frame, or [DECODE_PAST_US] past [clipEndUs]. Clipped at
+         * [clipEndUs] itself, a take that runs to the end of its file lost its last frame to the
+         * priming and ended on silence.
+         */
+        val decodeEndUs: Long = clipEndUs,
     )
 
     data class VoicePlan(val items: List<VoiceItem>)
@@ -442,10 +471,11 @@ class RenderPlan private constructor(
 
     /**
      * Whether the composition is ONE sequence, which is the only case [reweight] can answer for. The
-     * tails are a sequence of their own, so a post with a transition in it never is.
+     * tails are a sequence of their own, so a post with a transition in it never is, and so is the
+     * base's sound, so only a post nobody hears is.
      */
     val singleSequence: Boolean
-        get() = tracks.isEmpty() && extraAudioSequences == 0 && tails.isEmpty()
+        get() = tracks.isEmpty() && extraAudioSequences == 0 && tails.isEmpty() && !videoSeqHasAudio
 
     /** The tail whose item - lead and window - holds [timeUs] on the output timeline, or null. */
     fun tailAt(timeUs: Long): PlannedTail? = tailAt(tails, timeUs)
@@ -485,9 +515,9 @@ class RenderPlan private constructor(
             }
 
             // What was planned, or the tail `durationMs` asks for past it. Every layer is cut to
-            // this length, every audio sequence is measured against it and every trailing gap is the
-            // difference between it and a layer's end - and the base sequence now gets a trailing
-            // gap of its own, so the room the plan hands out is room the items really fill. A base
+            // this length, every audio sequence is measured against it and every trailing blank is
+            // the difference between it and a layer's end - and the base sequence gets a trailing
+            // blank of its own, so the room the plan hands out is room the items really fill. A base
             // whose whole planned length is under a millisecond is rare but reachable: a one
             // millisecond source at MAX_SPEED plans 250 us. The floor survives only for an empty
             // clip list, which the parser refuses and only a direct caller can produce.
@@ -619,9 +649,11 @@ class RenderPlan private constructor(
             } else {
                 (clip.volume * audio.originalVolume).coerceIn(0f, 1f)
             }
-            // A silent item inside a sequence that carries audio is filled with generated silence,
-            // so dropping the track is free and saves a decoder.
-            val sourceHasAudio = probe?.hasAudio ?: true
+            // A clip nobody hears is a gap on its track's sound (see `baseSoundSequence` in
+            // [CompositionBuilder]), which Media3 serves as silence, so dropping the track is free and
+            // saves a decoder. A picture never has any, whatever its probe said: an item for its
+            // sound would ask Media3 for the sound of a still.
+            val sourceHasAudio = !clip.image && (probe?.hasAudio ?: true)
 
             return PlannedClip(
                 clip = clip,
@@ -632,9 +664,10 @@ class RenderPlan private constructor(
                 // Math.floor, so a rounded plan would claim a microsecond the item does not have.
                 // That microsecond is not academic: the alpha gate is timed off this number, so the
                 // gate would still say visible for one compositor frame after the clip had run out,
-                // and the trailing gap's first blank frame sits on the gap's own first microsecond -
-                // media3's gap bitmap is OPAQUE BLACK, so the customer would see one black frame
-                // over their video. Flooring makes the plan and the item the same number.
+                // and the trailing blank's first frame sits on the blank's own first microsecond - the
+                // layer would blink out for a frame, and back when that stretch was a Media3 gap,
+                // whose bitmap is OPAQUE BLACK, the customer saw one black frame over their video.
+                // Flooring makes the plan and the item the same number.
                 outDurUs = floor((outUs - inUs) / speed.toDouble()).toLong(),
                 gain = gain,
                 removeAudio = gain <= 0f || !sourceHasAudio,
@@ -642,6 +675,8 @@ class RenderPlan private constructor(
                 rotationGlDeg = rotationGlDegOf(clip.rect),
                 frame = frame,
                 imageMimeType = if (clip.image) probe?.imageMimeType else null,
+                audioFrames = if (gain <= 0f || !sourceHasAudio) null else probe?.audioFrames,
+                sourceEndUs = probe?.durationMs?.takeIf { it > 0L }?.let { it * 1000L },
             )
         }
 
@@ -655,7 +690,7 @@ class RenderPlan private constructor(
          * zero and hiding the picture until `startMs` would show the wrong second of footage and
          * would play the layer's sound from the top of the post, because an alpha gate only ever
          * touches the picture. The silence that has to come before the sound is a gap at the head
-         * of the layer's sequence - see `layerSequence` in [CompositionBuilder].
+         * of the layer's sound - see `layerSoundSequence` in [CompositionBuilder].
          *
          * Cut, because the base decides how long the post is. A layer whose clips outlast it would
          * otherwise leave a sequence running past the one the output is measured by, and the
@@ -963,8 +998,8 @@ class RenderPlan private constructor(
          * the base, so one of them is Media3's primary input, and the primary is what the composited
          * video is measured by - it ends when the primary's stream does. A layer planned even a
          * millisecond past the base would therefore make the finished post longer than the base
-         * track, and `layerSequence` could not pad it back, because the trailing gap it would ask
-         * for has a negative duration and a gap of negative duration is no gap at all.
+         * track, and `layerSequence` could not pad it back, because the trailing blank it would ask
+         * for has a negative duration and a blank of negative duration is no blank at all.
          *
          * Null, rather than a clip shortened below [MIN_CLIP_US] of source, because that floor is
          * what stops a degenerate spec handing Media3 a zero-length item and so cannot be lowered.
@@ -1187,13 +1222,14 @@ class RenderPlan private constructor(
          *
          * The FIRST sample of a pass needs no such care when the pass starts at the top of the file,
          * which is every pass of a sound not trimmed at its start: the decoder's trim starts it on
-         * the sound's first sample. A pass trimmed to start inside the file is not exact, and cannot
-         * be made so from here. Media3 starts it on a whole codec frame near the trim - within a
-         * frame and the priming of it, a few tens of milliseconds for AAC - and decodes that frame
-         * without the one before it, so its first milliseconds rise from the codec's own window
-         * rather than start at full level. That moves where such a loop turns and softens its first
-         * instant; it leaves no hole. Placing it on the sample would take the codec's frame size and
-         * priming, which neither the probe nor an audio processor is told.
+         * the sound's first sample. A pass trimmed to start inside the file is put on its sample too,
+         * when the pre-flight read the file's frames - an AAC sound in an MP4, which is every `.m4a`:
+         * it is decoded from a whole frame ahead of its start and what comes before the start is
+         * thrown away, counted with the priming ([AudioFrames.cut]). Media3 left alone starts it on
+         * the first whole frame at or after the trim, the priming early, and decodes that frame
+         * without the one before it, so its first milliseconds rose from the codec's own window;
+         * that is still how a sound in any other file starts - an `.mp3`, whose frames nothing here
+         * reads. It moves where such a loop turns and softens its first instant, and leaves no hole.
          */
         private fun planMusic(
             music: Music?,
@@ -1213,6 +1249,8 @@ class RenderPlan private constructor(
              */
             // How long the file is, as far as the probe can say; null when it could not say.
             val probedMs = probes[music.uri]?.durationMs?.takeIf { it > 0L }
+            // Its frames, when the pre-flight could read them: every pass is then cut on the sample.
+            val frames = probes[music.uri]?.audioFrames
             val outMs = if (probedMs != null) min(music.outMs, probedMs) else music.outMs
             val sectionMs = outMs - music.inMs
             val trackLenUs = sectionMs * 1000L
@@ -1284,6 +1322,7 @@ class RenderPlan private constructor(
                 val fileUs = if (speed == 1f) lenUs else min(inUs + trackLenUs - itemInUs, Math.round(lenUs * speed.toDouble()))
                 val fadesIn = fadeInUs > 0L && atUs < startUs + fadeInUs
                 val fadesOut = fadeOutUs > 0L && atUs + lenUs > endUs - fadeOutUs
+                val cut = frames?.cut(itemInUs, itemInUs + fileUs, probedMs?.let { it * 1000L })
                 MusicItem(
                     inUs = itemInUs,
                     outUs = itemInUs + fileUs,
@@ -1295,11 +1334,13 @@ class RenderPlan private constructor(
                         fadeOutUs = if (fadesOut) fadeOutUs else 0L,
                     ),
                     atUs = atUs,
-                    decodeEndUs = decodeEndUs(itemInUs + fileUs, probedMs),
+                    decodeEndUs = cut?.toUs ?: decodeEndUs(itemInUs + fileUs, probedMs),
                     lengthUs = lenUs,
                     speed = speed,
                     effect = music.effect,
                     varispeed = music.varispeed,
+                    decodeFromUs = cut?.fromUs ?: itemInUs,
+                    skipUs = cut?.skipUs ?: 0L,
                 )
             }
             return MusicPlan(uri = music.uri, leadGapUs = startUs, items = items)
@@ -1370,6 +1411,7 @@ class RenderPlan private constructor(
                     uri = take.uri,
                     clipEndUs = lenUs,
                     level = take.volume,
+                    decodeEndUs = decodeEndUs(lenUs, probed?.durationMs?.takeIf { it > 0L }),
                 )
                 cursorUs = startUs + lenUs
             }

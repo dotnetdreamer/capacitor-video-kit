@@ -161,6 +161,11 @@ dependencies {
     implementation "androidx.media3:media3-common:$media3Version"
     implementation "androidx.media3:media3-muxer:$media3Version"
     // media3-exoplayer arrives transitively through media3-transformer; not listed on purpose.
+    // The two below arrive the same way, and are listed because [AudioFrames] reads a file's audio
+    // frames with the very extractor Media3 decodes it through. Same version, so nothing resolves
+    // differently.
+    implementation "androidx.media3:media3-extractor:$media3Version"
+    implementation "androidx.media3:media3-datasource:$media3Version"
 
     // --- BackgroundPublisher: the background transport ---
     // CoroutineWorker has lived in work-runtime since 2.9.0; work-runtime-ktx is an empty artifact.
