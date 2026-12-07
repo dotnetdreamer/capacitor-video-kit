@@ -427,7 +427,7 @@ class CameraTest {
         assertTrue(incoming[0] is Presentation)
         assertTrue(isCamera(incoming[1]))
         assertTrue(incoming[2] is TransitionEffect)
-        val tail = sequences[1].editedMediaItems.first { it.mediaItem.mediaId != "androidx-media3-GapMediaItem" }
+        val tail = sequences[1].editedMediaItems.first { it.mediaItem.mediaId != CompositionBuilder.BLANK_MEDIA_ID }
         val outgoing = tail.effects.videoEffects
         assertTrue(outgoing[0] is Presentation)
         assertTrue(isCamera(outgoing[1]))

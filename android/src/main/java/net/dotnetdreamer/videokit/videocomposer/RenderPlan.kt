@@ -269,15 +269,15 @@ class RenderPlan private constructor(
      * THE LEAD. The item handed to Media3 usually starts a little BEFORE the window, [leadUs]
      * early, on the outgoing clip's own footage - the very frames the base is showing at those
      * instants. It is there because of how Media3 pairs inputs: the compositor draws each base
-     * frame with the tails' frame NEAREST in time, and the frames of the gap before a tail tick at
-     * a fixed 30 fps from the gap's own start. A window whose tail happens to decode its first
-     * frame a few milliseconds late would have the gap's last frame paired with the window's first
-     * base frame, and a gap frame is hidden - so the incoming side, nearly transparent at the start
-     * of most transitions, would be drawn over nothing: one black frame. With real footage laid
-     * before the window, the nearest frame is always a tail frame. During the lead the tail shows
-     * the outgoing side at progress 0, which every transition defines as the outgoing clip exactly
-     * as it plays, under the base's identical picture, so it cannot be seen; its sound is held
-     * silent, because the base is playing that sound already.
+     * frame with the tails' frame NEAREST in time, and the frames of the blank before a tail tick
+     * at the output's rate from the blank's own start. A window whose tail happens to decode its
+     * first frame a few milliseconds late would have the blank's last frame paired with the
+     * window's first base frame, and a blank frame is hidden - so the incoming side, nearly
+     * transparent at the start of most transitions, would be drawn over nothing: one black frame.
+     * With real footage laid before the window, the nearest frame is always a tail frame. During
+     * the lead the tail shows the outgoing side at progress 0, which every transition defines as
+     * the outgoing clip exactly as it plays, under the base's identical picture, so it cannot be
+     * seen; its sound is held silent, because the base is playing that sound already.
      *
      * The lead is taken out of footage the outgoing clip really has, and only when the tail is that
      * clip carried on: the same file, trimmed to start where the base's copy stops, framed and sped
@@ -861,7 +861,7 @@ class RenderPlan private constructor(
          * microseconds before it: the most source that plays for no longer than the room, measured
          * through the same floor Media3 measures the item with, so the item can never run into the
          * next one. Exactly at [itemEndUs] for a tail at normal speed or faster; a slowed one can
-         * only land on every few microseconds, and the gap that leaves is a gap like any other.
+         * only land on every few microseconds, and the few it leaves are a blank like any other.
          */
         private fun PlannedTail.endingBy(itemEndUs: Long): PlannedTail {
             val speed = clip.clip.speed.coerceIn(ComposeSpecParser.MIN_SPEED, ComposeSpecParser.MAX_SPEED).toDouble()
@@ -906,7 +906,7 @@ class RenderPlan private constructor(
          * between two frames of any ordinary source - a 24 fps clip's is 42 ms, and a phone that
          * drops a frame doubles it - so that the frame paired with a window's first frame is the
          * tail's own, and short enough to cost next to nothing to decode. A source slower than
-         * 10 fps can still pair a window's first frame with the gap before it.
+         * 10 fps can still pair a window's first frame with the blank before it.
          */
         private const val TAIL_LEAD_US = 100_000L
 
@@ -938,10 +938,10 @@ class RenderPlan private constructor(
         /**
          * The tail whose ITEM - its lead and its window - holds [timeUs], or null. Pure and here,
          * rather than inside the compositor that asks it, because it is the whole of what hides the
-         * tails' gaps, which are served as opaque black frames and are never anything the post
-         * should show. The lead is inside, so that its frames are drawn: they are what the
-         * compositor pairs with a window's first frame. The items are in order and never overlap,
-         * so the first one that has not ended yet is the only candidate.
+         * blanks between the tails, which are never anything the post should show. The lead is
+         * inside, so that its frames are drawn: they are what the compositor pairs with a window's
+         * first frame. The items are in order and never overlap, so the first one that has not
+         * ended yet is the only candidate.
          */
         fun tailAt(tails: List<PlannedTail>, timeUs: Long): PlannedTail? {
             for (tail in tails) {

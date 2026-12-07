@@ -83,6 +83,19 @@ object CompositionBuilder {
      */
     const val MAX_DELAY_BETWEEN_SAMPLES_MS = 60_000L
 
+    /**
+     * The picture [blankItem] holds between two tails: a PNG of one fully transparent pixel, as a
+     * `data:` URI so that it needs no file.
+     */
+    internal const val BLANK_PICTURE_URI =
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNgAAIAAAUAAen63NgAAAAASUVORK5CYII="
+
+    /**
+     * The media ID every [blankItem] carries, so that a blank can be told from a tail without its
+     * URI, which a JVM test cannot parse. Transformer reads a media ID only to spot its own gaps.
+     */
+    internal const val BLANK_MEDIA_ID = "videokit-blank"
+
     fun toComposition(
         plan: RenderPlan,
         /**
@@ -102,7 +115,8 @@ object CompositionBuilder {
         val output = plan.spec.output
 
         val sequences = ArrayList<EditedMediaItemSequence>(
-            1 + plan.tracks.size + (if (plan.tails.isEmpty()) 0 else 1) + plan.extraAudioSequences,
+            1 + plan.tracks.size + (if (plan.tails.isEmpty()) 0 else 1) +
+                (if (plan.tails.any { !it.clip.removeAudio }) 1 else 0) + plan.extraAudioSequences,
         )
         // The grade is ONE instance for the whole post, handed to every clip on every sequence. It
         // holds nothing but the matrix, and Media3 turns it into a fresh shader program wherever it
@@ -201,10 +215,11 @@ object CompositionBuilder {
         // The tails go RIGHT AFTER the base, which by the order above draws them UNDER it - the
         // contract's "outgoing side over black, incoming side over that". Registered after it, they
         // are never the primary input either: the primary stays the top layer when there are
-        // layers and the base when there are none, so the output keeps the cadence it has today
-        // and never takes on the 30 fps of the blank frames that fill the tails' gaps.
+        // layers and the base when there are none, so the output keeps the cadence it has today,
+        // whatever the blanks between the tails tick at. Their sound follows on a sequence of its own.
         if (plan.tails.isNotEmpty()) {
             sequences += tailSequence(plan.tails, plan.totalUs, output, grade, focuses, plan.camera, background)
+            tailSoundSequence(plan.tails, plan.totalUs, output, grade, focuses)?.let { sequences += it }
         }
         plan.music?.let { sequences += musicSequence(it) }
         for (clip in plan.musicTracks) sequences += musicSequence(clip)
@@ -266,11 +281,10 @@ object CompositionBuilder {
         // is asked about is the sequence's index in the list above - which is why this takes
         // `layers` and not the plan's own bottom-to-top list, whatever their length. A post with
         // transitions and no layers gets one too, so that the tails' input is drawn only while a
-        // tail is playing. Between tails that input is a gap, which Media3 serves as small opaque
-        // black frames; under the base those are black on black today, wherever the base is
-        // transparent, but they are a picture nobody asked for, and a gate that costs a comparison
-        // per frame is cheaper than reasoning about them every time the base learns to be
-        // transparent somewhere new.
+        // tail is playing. Between tails that input is a blank picture (see [tailSequence]), which
+        // is transparent and would show nothing anyway; it is hidden all the same, because a gate
+        // that costs a comparison per frame is cheaper than reasoning about what that input holds
+        // every time the base learns to be transparent somewhere new.
         if (layers.isNotEmpty() || plan.tails.isNotEmpty()) {
             builder.setVideoCompositorSettings(
                 LayerCompositor(
@@ -520,16 +534,33 @@ object CompositionBuilder {
 
     /**
      * Every transition's outgoing side on ONE sequence spanning the whole output: each tail laid at
-     * its window, lead first (see [RenderPlan.PlannedTail]), with a gap before it for the stretch
-     * since the last one closed, and a gap after the last to pad the sequence to the post's length.
+     * its window, lead first (see [RenderPlan.PlannedTail]), with a BLANK before it for the stretch
+     * since the last one closed, and a blank after the last to pad the sequence to the post's length.
      *
      * One sequence is enough because two windows never overlap - each lies inside its own incoming
      * clip (see [RenderPlan.PlannedTail]) - and it is the same trick a layer plays with its start
-     * time, for the same reason: a tail has to be HEARD from its window's first instant as well as
-     * seen, and a gap delays both. Every length comes off the plan's floored numbers - the gaps are
-     * the differences between them and each item runs exactly its lead and its window, less any end
-     * the next tail borrowed for its own lead ([RenderPlan.PlannedTail.itemEndUs]) - so an item
-     * never ends while its gate still calls it open, which is the rule [layerSequence] explains.
+     * time, for the same reason: a tail has to be seen from its window's first instant, and a blank
+     * delays it. Every length comes off the plan's floored numbers - the blanks are the differences
+     * between them and each item runs exactly its lead and its window, less any end the next tail
+     * borrowed for its own lead ([RenderPlan.PlannedTail.itemEndUs]) - so an item never ends while
+     * its gate still calls it open, which is the rule [layerSequence] explains.
+     *
+     * A blank and not a Media3 gap, because a gap here drew the outgoing side AHEAD of its own
+     * window. In 1.11.1 a sequence hands the compositor its frames in textures from one pool
+     * (`FinalShaderProgramWrapper`), and `TexturePool.ensureConfigured` deletes and remakes every
+     * texture of that pool the moment a frame of another size arrives, the ones the compositor is
+     * still holding included. A gap's frames are 16 x 16 and a tail's are the output's size, so every
+     * switch between the two remade the pool under frames the compositor held. The wrapper's record
+     * of what the compositor holds is a queue of their timestamps, which the remake leaves alone, so
+     * from then on each frame the compositor let go of freed a texture that was still waiting in its
+     * queue, and the next frame was drawn into it: the waiting frame showed a picture from up to as
+     * many frames later as were held at the switches. On the A13 (2026-12-07) the outgoing side of
+     * a whip out of a template's frozen frame ran two frames ahead of its window at the first whip
+     * and four at the later ones, with black opening between it and the incoming side, and flashes
+     * showed black frames - tail frames redrawn from the gap after their item.
+     * [blankItem] is drawn at the output's size, as every tail is, so the pool is never remade; the
+     * gate hides a blank exactly as it hid a gap. A layer's sequence still uses gaps, and the black
+     * last frame [LayerCompositor] hides on a layer is the same remake.
      *
      * Padded to the post's length like a layer, although it is never the primary input. A secondary
      * input that has ended hands the compositor its LAST frame for every output frame that follows,
@@ -538,9 +569,8 @@ object CompositionBuilder {
      * letterbox bars of every clip after it.
      *
      * A tail item is a clip like any other - trimmed, sped, reframed and graded by [editedClip] -
-     * with the outgoing side's look drawn over its frames and its sound silent through the lead,
-     * where the base is still playing it, then fading out across the window, under the incoming
-     * clip's sound fading in on the base.
+     * with the outgoing side's look drawn over its frames. Picture only: its sound is on
+     * [tailSoundSequence], which says why.
      */
     private fun tailSequence(
         tails: List<RenderPlan.PlannedTail>,
@@ -552,17 +582,66 @@ object CompositionBuilder {
         /** The canvas a transition's outgoing side is laid on, or null for black. */
         background: FloatArray? = null,
     ): EditedMediaItemSequence {
-        val trackTypes = if (tails.any { !it.clip.removeAudio }) {
-            setOf(C.TRACK_TYPE_AUDIO, C.TRACK_TYPE_VIDEO)
-        } else {
-            setOf(C.TRACK_TYPE_VIDEO)
-        }
-        val builder = EditedMediaItemSequence.Builder(trackTypes)
+        val builder = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_VIDEO))
         val geometries = Geometries()
         var cursorUs = 0L
         for (tail in tails) {
-            // A gap must have a positive duration or Media3 rejects it; two windows that meet
-            // exactly have nothing between them.
+            // Only where there is room: two windows that meet exactly have nothing between them.
+            val blankUs = tail.itemStartUs - cursorUs
+            if (blankUs > 0L) builder.addItem(blankItem(blankUs, output, geometries))
+            builder.addItem(
+                editedClip(
+                    tail.clip.copy(removeAudio = true),
+                    tail.itemStartUs,
+                    output,
+                    grade,
+                    focuses,
+                    geometries,
+                    transition = TransitionEffect(TransitionRole.FROM, tail.transition, tail.startUs, tail.durUs, background),
+                    camera = camera,
+                ),
+            )
+            cursorUs = tail.itemEndUs
+        }
+        val trailingUs = totalUs - cursorUs
+        if (trailingUs > 0L) builder.addItem(blankItem(trailingUs, output, geometries))
+        return builder.build()
+    }
+
+    /**
+     * The sound of every transition's outgoing side, beside [tailSequence]'s pictures: each tail
+     * that has sound laid at its picture's place, silent through its lead, where the base is still
+     * playing that sound, then fading out across its window, under the incoming clip's sound fading
+     * in on the base. A gap stands for every stretch between them, and one after the last pads the
+     * sequence to the post's length, as the pictures' sequence is padded. Null when no tail has
+     * sound.
+     *
+     * Apart from the pictures because their sequence opens with a picture, [blankItem], and Media3
+     * 1.11.1 cannot open a sequence that carries sound with one. For a first item with no sound of
+     * its own, `SequenceAssetLoader.onOutputFormat` asks the export for a silent track's consumer
+     * there and then and `checkNotNull`s the answer, and `TransformerInternal` answers null to every
+     * sequence but the one whose sound sets the mix until that one has started it - here the base,
+     * whose file reports its format long after one pixel has loaded. On the A13 (2026-12-07) two
+     * whips between clips with sound failed that way before a frame was drawn, on a bare
+     * NullPointerException. A gap is served by `GapSignalingAssetLoader`, which does not need an
+     * answer at once - the music opens with one the same way - and a sequence of sound alone has no
+     * picture for a gap's size to upset.
+     */
+    private fun tailSoundSequence(
+        tails: List<RenderPlan.PlannedTail>,
+        totalUs: Long,
+        output: Output,
+        grade: ColorMatrixEffect?,
+        focuses: Focuses,
+    ): EditedMediaItemSequence? {
+        if (tails.all { it.clip.removeAudio }) return null
+        val builder = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_AUDIO))
+        val geometries = Geometries()
+        var cursorUs = 0L
+        for (tail in tails) {
+            // A tail with no sound is silence like the stretches either side of it: the next gap
+            // runs on through it.
+            if (tail.clip.removeAudio) continue
             val gapUs = tail.itemStartUs - cursorUs
             if (gapUs > 0L) builder.addGap(gapUs)
             builder.addItem(
@@ -573,29 +652,63 @@ object CompositionBuilder {
                     grade,
                     focuses,
                     geometries,
-                    transition = TransitionEffect(TransitionRole.FROM, tail.transition, tail.startUs, tail.durUs, background),
                     // Over the part of the window the item still plays: all of it, unless the next
                     // tail borrowed its end, and then the fade still reaches silence rather than
                     // stopping on a click at a tenth of the level.
                     fadeOutUs = tail.itemEndUs - tail.startUs,
                     silentUs = tail.leadUs,
-                    camera = camera,
+                    removeVideo = true,
                 ),
             )
             cursorUs = tail.itemEndUs
         }
+        // A gap must have a positive duration or Media3 rejects it.
         val trailingUs = totalUs - cursorUs
         if (trailingUs > 0L) builder.addGap(trailingUs)
         return builder.build()
     }
 
     /**
+     * The stretch between two tails on their sequence, [durationUs] long: one transparent pixel held
+     * as a picture and drawn at the output's size, so that its frames are the size of every tail's
+     * and the sequence's texture pool is never remade - see [tailSequence] for what a remake did.
+     *
+     * It plays where a gap did and as a gap did. It is a picture item like a clip's, its length to
+     * the microsecond and its frames at the output's rate, where a gap's ran at 30 whatever the
+     * output's was; the gate hides it, and the sequence it is on carries no sound - a picture cannot
+     * open one that does (see [tailSoundSequence]). Transparent besides, so that a frame the gate let
+     * through would show nothing. Stretched rather than fitted: one pixel has no shape to keep. Read
+     * from its own URI rather than a file, so there is nothing to write or to lose, and Media3 reads
+     * it as it reads any picture - its MIME type says it is one, and its loader's data source takes a
+     * `data:` URI.
+     */
+    private fun blankItem(durationUs: Long, output: Output, geometries: Geometries): EditedMediaItem {
+        val mediaItem = MediaItem.Builder()
+            .setMediaId(BLANK_MEDIA_ID)
+            .setUri(Uri.parse(BLANK_PICTURE_URI))
+            .setMimeType(MimeTypes.IMAGE_PNG)
+            .setImageDurationMs(max(1L, (durationUs + 999L) / 1000L))
+            .build()
+        return EditedMediaItem.Builder(mediaItem)
+            .setDurationUs(durationUs)
+            .setFrameRate(output.fps)
+            .setEffects(
+                Effects(
+                    emptyList(),
+                    listOf(geometries.presentation(output.width, output.height, Presentation.LAYOUT_STRETCH_TO_FIT)),
+                ),
+            )
+            .build()
+    }
+
+    /**
      * One clip as a Media3 item.
      *
-     * [transition], [fadeInUs], [fadeOutUs] and [silentUs] are for a clip a transition touches and
-     * nothing else: the incoming side's effect and fade-in on a base clip; the outgoing side's
-     * effect on a tail, silent for its first [silentUs] and then fading out over [fadeOutUs]. Left
-     * at their defaults they change nothing - the effect list and the audio processors are the ones
+     * [transition], [fadeInUs], [fadeOutUs], [silentUs] and [removeVideo] are for a clip a
+     * transition touches and nothing else: the incoming side's effect and fade-in on a base clip;
+     * the outgoing side's effect on a tail's picture, and its sound, silent for its first
+     * [silentUs] and then fading out over [fadeOutUs], as an item with no picture at all. Left at
+     * their defaults they change nothing - the effect list and the audio processors are the ones
      * every clip was given before transitions existed.
      *
      * [startUs] is where the item starts on its sequence's timeline, which is the output's. Only a
@@ -614,6 +727,7 @@ object CompositionBuilder {
         fadeOutUs: Long = 0L,
         silentUs: Long = 0L,
         camera: CameraTrack? = null,
+        removeVideo: Boolean = false,
     ): EditedMediaItem {
         val clip = planned.clip
         val mediaItem = if (clip.image) pictureItem(planned) else MediaItem.Builder()
@@ -671,7 +785,9 @@ object CompositionBuilder {
         // shows, then put on that rectangle - see RenderPlan.fitBoxes for why it takes two. The frame
         // both of them work against is the clip's own: the output frame on the base track, and the
         // layer's rectangle on any other.
-        val geometry: List<Effect> = if (planned.reframed) {
+        val geometry: List<Effect> = if (removeVideo) {
+            emptyList()
+        } else if (planned.reframed) {
             Reframe(clip, planned.frame, planned.rotationGlDeg).let { listOf(it.cut, it.placement) }
         } else {
             listOf(geometries.presentation(planned.frame.width, planned.frame.height, layoutFor(clip.fit)))
@@ -723,18 +839,25 @@ object CompositionBuilder {
         // cutout's guide be the graded picture, and the flow interpolator draws an opaque frame, so a
         // frame it makes is cut out at its own source time. Before the geometry, which carries the alpha
         // on. Premultiplied ahead of a transition's side, whose `over()` reads it so.
-        val videoEffects: List<Effect> = listOfNotNull(
-            focuses.effectFor(planned, startUs),
-            grade,
-            if (planned.slowed) SlowMotionEffect(startUs, startUs + planned.outDurUs, output.fps) else null,
-            focuses.cutoutFor(planned, startUs, throughTransition = transition != null),
-        ) + geometry + listOfNotNull(
-            camera?.takeIf { planned.zoomed }?.let { CameraTransformation(it) },
-            transition,
-        )
+        //
+        // A clip that is sound alone gets none of them: there is no picture to draw them on.
+        val videoEffects: List<Effect> = if (removeVideo) {
+            emptyList()
+        } else {
+            listOfNotNull(
+                focuses.effectFor(planned, startUs),
+                grade,
+                if (planned.slowed) SlowMotionEffect(startUs, startUs + planned.outDurUs, output.fps) else null,
+                focuses.cutoutFor(planned, startUs, throughTransition = transition != null),
+            ) + geometry + listOfNotNull(
+                camera?.takeIf { planned.zoomed }?.let { CameraTransformation(it) },
+                transition,
+            )
+        }
 
         val builder = EditedMediaItem.Builder(mediaItem)
             .setRemoveAudio(planned.removeAudio)
+            .setRemoveVideo(removeVideo)
             // A MAXIMUM, not a target: 60 fps sources and speed-ups are decimated to this. Media3
             // turns it into one frame interval in the asset loader's video renderer and drops any
             // decoded frame that arrives inside it, and the speed change has already been applied
@@ -1227,8 +1350,9 @@ object CompositionBuilder {
         /**
          * A tail's frame is drawn whole and where it is - it is already the output's size and its
          * look already moved it - and only while a tail item is playing, lead included. Anywhere
-         * else the input is a gap, and the frame is hidden. The timestamp is the tail frame's OWN,
-         * which is the same number the tail's effect computed its progress from.
+         * else the input is a blank (see [tailSequence]), and the frame is hidden. The timestamp is
+         * the tail frame's OWN, which is the same number the tail's effect computed its progress
+         * from.
          */
         private fun tailAt(timeUs: Long): OverlaySettings =
             if (RenderPlan.tailAt(tails, timeUs) == null) TAIL_HIDDEN else TAIL
@@ -1345,7 +1469,7 @@ object CompositionBuilder {
             /** A tail inside its window: full frame, centred and opaque, exactly like the base. */
             val TAIL: OverlaySettings = StaticOverlaySettings.Builder().build()
 
-            /** The tails' input between windows, where all it carries is a gap. */
+            /** The tails' input between windows, where all it carries is a blank. */
             val TAIL_HIDDEN: OverlaySettings = StaticOverlaySettings.Builder().setAlphaScale(0f).build()
         }
     }

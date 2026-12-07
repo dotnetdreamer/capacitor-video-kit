@@ -7,6 +7,7 @@ import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.GainProcessor
 import androidx.media3.common.audio.SonicAudioProcessor
 import androidx.media3.common.audio.SpeedProvider
+import androidx.media3.common.util.Size
 import androidx.media3.effect.Presentation
 import androidx.media3.effect.RgbMatrix
 import org.junit.Assert.assertArrayEquals
@@ -454,6 +455,10 @@ class CompositionBuilderTest {
 
     private fun isGap(item: androidx.media3.transformer.EditedMediaItem) = item.mediaItem.mediaId == gapMediaId
 
+    /** A stretch of the tails' sequence between two tails (see `CompositionBuilder.blankItem`). */
+    private fun isBlank(item: androidx.media3.transformer.EditedMediaItem) =
+        item.mediaItem.mediaId == CompositionBuilder.BLANK_MEDIA_ID
+
     private fun dissolve(from: Clip) = Transition(
         kind = "dissolve",
         from = from,
@@ -500,18 +505,72 @@ class CompositionBuilderTest {
     }
 
     @Test
-    fun `transitions add one tails sequence right after the base, and the base stays primary`() {
+    fun `transitions add the tails' pictures right after the base and their sound after them, and the base stays primary`() {
         val plan = twoTransitions()
         val sequences = CompositionBuilder.toComposition(plan, emptyList(), null).sequences
-        assertEquals(2, sequences.size)
+        assertEquals(3, sequences.size)
         // The first sequence registered is Media3's primary, and with no layers it is still the
         // base: its three clips, trimmed where the lowering left them.
         assertEquals(
             listOf(1_500_000L, 1_700_000L, 2_000_000L),
             sequences[0].editedMediaItems.map { clippingOf(it).endPositionUs },
         )
-        // Then the tails, under it: gap, tail, gap, tail, gap.
-        assertEquals(listOf(true, false, true, false, true), sequences[1].editedMediaItems.map { isGap(it) })
+        // Then the tails' pictures, under it: blank, tail, blank, tail, blank.
+        assertEquals(setOf(C.TRACK_TYPE_VIDEO), sequences[1].trackTypes)
+        assertEquals(listOf(true, false, true, false, true), sequences[1].editedMediaItems.map { isBlank(it) })
+        // And their sound: gap, tail, gap, tail, gap.
+        assertEquals(setOf(C.TRACK_TYPE_AUDIO), sequences[2].trackTypes)
+        assertEquals(listOf(true, false, true, false, true), sequences[2].editedMediaItems.map { isGap(it) })
+    }
+
+    @Test
+    fun `the tails' sound opens with a gap and lays each tail where its picture is`() {
+        // A picture cannot open a sequence that carries sound: Media3 1.11.1 throws on it unless the
+        // sequence is the one whose sound sets the mix (see CompositionBuilder.tailSoundSequence).
+        val plan = twoTransitions()
+        val sequences = CompositionBuilder.toComposition(plan, emptyList(), null).sequences
+        val pictures = sequences[1].editedMediaItems.filterNot { isBlank(it) }
+        val sound = sequences[2].editedMediaItems
+        assertTrue(isGap(sound.first()))
+        var cursorUs = 0L
+        var tailIndex = 0
+        for (item in sound) {
+            if (isGap(item)) {
+                assertTrue(item.durationUs > 0L)
+                cursorUs += item.durationUs
+                continue
+            }
+            val tail = plan.tails[tailIndex]
+            assertEquals(tail.itemStartUs, cursorUs)
+            // The same stretch of the same clip as the picture, with no picture of its own.
+            assertEquals(clippingOf(pictures[tailIndex]), clippingOf(item))
+            assertTrue(item.removeVideo)
+            assertFalse(item.removeAudio)
+            assertTrue(item.effects.videoEffects.isEmpty())
+            val clipping = clippingOf(item)
+            cursorUs += clipping.endPositionUs - clipping.startPositionUs
+            assertEquals(tail.itemEndUs, cursorUs)
+            tailIndex++
+        }
+        assertEquals(plan.tails.size, tailIndex)
+        assertEquals(plan.totalUs, cursorUs)
+    }
+
+    @Test
+    fun `between the tails are blank pictures at the output's size and rate, and never a media3 gap`() {
+        // A gap's frames are 16 x 16 and a tail's the output's size, and Media3 1.11.1 remakes a
+        // sequence's whole texture pool at every change of size, under frames the compositor still
+        // holds - which drew the outgoing side of a transition ahead of its window on the A13.
+        val tails = CompositionBuilder.toComposition(twoTransitions(), emptyList(), null).sequences[1]
+        assertTrue(tails.editedMediaItems.none { isGap(it) })
+        val blanks = tails.editedMediaItems.filter { isBlank(it) }
+        assertEquals(3, blanks.size)
+        for (blank in blanks) {
+            assertEquals(30, blank.frameRate)
+            val geometry = blank.effects.videoEffects.single() as Presentation
+            assertEquals(Size(720, 1280), geometry.configure(1, 1))
+            assertTrue(blank.effects.audioProcessors.isEmpty())
+        }
     }
 
     @Test
@@ -521,14 +580,14 @@ class CompositionBuilderTest {
         var cursorUs = 0L
         var tailIndex = 0
         for (item in tails.editedMediaItems) {
-            if (isGap(item)) {
+            if (isBlank(item)) {
                 assertTrue(item.durationUs > 0L)
                 cursorUs += item.durationUs
                 continue
             }
             val tail = plan.tails[tailIndex++]
             // Each tail starts exactly where its lead opens and runs to exactly where its window
-            // closes, so no gap frame ever stands where the gate says a tail is.
+            // closes, so no blank frame ever stands where the gate says a tail is.
             assertEquals(tail.itemStartUs, cursorUs)
             assertEquals(tail.startUs - 100_000L, cursorUs)
             val clipping = clippingOf(item)
@@ -546,7 +605,7 @@ class CompositionBuilderTest {
     @Test
     fun `windows that meet still tile the output, the earlier item stopping where the next lead starts`() {
         // `b` is all transition, so the second tail borrows the last 50 ms of the first one's item
-        // for its lead: tail, tail, back to back, with no gap between them for a hidden frame to
+        // for its lead: tail, tail, back to back, with no blank between them for a hidden frame to
         // stand in, and each item exactly as long as Media3 will measure it.
         val plan = RenderPlan.build(
             spec(
@@ -559,11 +618,11 @@ class CompositionBuilderTest {
             probes("a", "b", "c"),
         )
         val tails = CompositionBuilder.toComposition(plan, emptyList(), null).sequences[1]
-        assertEquals(listOf(true, false, false, true), tails.editedMediaItems.map { isGap(it) })
+        assertEquals(listOf(true, false, false, true), tails.editedMediaItems.map { isBlank(it) })
         var cursorUs = 0L
         var tailIndex = 0
         for (item in tails.editedMediaItems) {
-            if (isGap(item)) {
+            if (isBlank(item)) {
                 cursorUs += item.durationUs
                 continue
             }
@@ -580,7 +639,7 @@ class CompositionBuilderTest {
     }
 
     @Test
-    fun `the tails are drawn only while a tail is playing, and hidden over every gap`() {
+    fun `the tails are drawn only while a tail is playing, and hidden over every blank`() {
         val settings = CompositionBuilder.toComposition(twoTransitions(), emptyList(), null).videoCompositorSettings
         // Input 0 is the base, composited as it arrives; input 1 is the tails, whose items run
         // 1.4..2.0 s and 3.1..3.5 s - each window with its tenth of a second of lead.
@@ -600,11 +659,12 @@ class CompositionBuilderTest {
     fun `with layers the tails sit after the base, under it, and the top layer stays primary`() {
         val plan = twoTransitions(tracks = listOf(layer("pip", "d", 900, z = 1)))
         val composition = CompositionBuilder.toComposition(plan, emptyList(), null)
-        // The layer, the base, the tails.
-        assertEquals(3, composition.sequences.size)
+        // The layer, the base, the tails' pictures and their sound.
+        assertEquals(4, composition.sequences.size)
         assertEquals(900_000L, clippingOf(composition.sequences[0].editedMediaItems[0]).endPositionUs)
         assertEquals(1_500_000L, clippingOf(composition.sequences[1].editedMediaItems[0]).endPositionUs)
-        assertTrue(isGap(composition.sequences[2].editedMediaItems[0]))
+        assertTrue(isBlank(composition.sequences[2].editedMediaItems[0]))
+        assertEquals(setOf(C.TRACK_TYPE_AUDIO), composition.sequences[3].trackTypes)
         val settings = composition.videoCompositorSettings
         // The layer keeps its gate, the base its full frame, and the tails theirs.
         assertEquals(0f, settings.getOverlaySettings(0, 1_000_000L).alphaScale, 0f)
@@ -636,19 +696,24 @@ class CompositionBuilderTest {
             assertEquals(1, item.effects.audioProcessors.size)
         }
 
-        // Each tail draws the outgoing side and fades its sound out.
-        val tailItems = sequences[1].editedMediaItems.filterNot { isGap(it) }
+        // Each tail draws the outgoing side, with no sound...
+        val tailItems = sequences[1].editedMediaItems.filterNot { isBlank(it) }
         for ((i, item) in tailItems.withIndex()) {
             val side = transitionOf(item)!!
             assertEquals(TransitionRole.FROM, side.role)
             assertEquals(plan.tails[i].startUs, side.startUs)
             assertEquals(plan.tails[i].durUs, side.durUs)
-            assertEquals(1, item.effects.audioProcessors.size)
+            assertTrue(item.removeAudio)
+            assertTrue(item.effects.audioProcessors.isEmpty())
         }
+        // ...and its sound, beside it, fades out.
+        val soundItems = sequences[2].editedMediaItems.filterNot { isGap(it) }
+        assertEquals(tailItems.size, soundItems.size)
+        for (item in soundItems) assertEquals(1, item.effects.audioProcessors.size)
     }
 
     @Test
-    fun `a silent tail makes the tails sequence picture only`() {
+    fun `tails with no sound get no sequence for it`() {
         val plan = RenderPlan.build(
             spec(
                 listOf(
@@ -658,10 +723,34 @@ class CompositionBuilderTest {
             ),
             probes("a", "b"),
         )
-        val tails = CompositionBuilder.toComposition(plan, emptyList(), null).sequences[1]
-        assertEquals(setOf(androidx.media3.common.C.TRACK_TYPE_VIDEO), tails.trackTypes)
-        val loud = CompositionBuilder.toComposition(twoTransitions(), emptyList(), null).sequences[1]
-        assertTrue(loud.trackTypes.contains(androidx.media3.common.C.TRACK_TYPE_AUDIO))
+        val sequences = CompositionBuilder.toComposition(plan, emptyList(), null).sequences
+        // The base and the tails' pictures, and no sequence for a sound nobody hears.
+        assertEquals(2, sequences.size)
+        assertEquals(setOf(androidx.media3.common.C.TRACK_TYPE_VIDEO), sequences[1].trackTypes)
+        val loud = CompositionBuilder.toComposition(twoTransitions(), emptyList(), null).sequences
+        assertEquals(setOf(androidx.media3.common.C.TRACK_TYPE_VIDEO), loud[1].trackTypes)
+        assertEquals(setOf(androidx.media3.common.C.TRACK_TYPE_AUDIO), loud[2].trackTypes)
+    }
+
+    @Test
+    fun `a silent tail among loud ones is silence on the tails' sound, like the stretches beside it`() {
+        val plan = RenderPlan.build(
+            spec(
+                listOf(
+                    clip("a", outMs = 1_500),
+                    clip("b", outMs = 1_700).copy(
+                        transitionIn = dissolve(clip("a", inMs = 1_500, outMs = 2_000).copy(muted = true)),
+                    ),
+                    clip("c", outMs = 2_000).copy(transitionIn = dissolve(clip("b", inMs = 1_700, outMs = 2_000))),
+                ),
+            ),
+            probes("a", "b", "c"),
+        )
+        val sound = CompositionBuilder.toComposition(plan, emptyList(), null).sequences[2].editedMediaItems
+        // One gap runs on through the first tail, then the second tail plays, then the padding.
+        assertEquals(listOf(true, false, true), sound.map { isGap(it) })
+        assertEquals(plan.tails[1].itemStartUs, sound[0].durationUs)
+        assertEquals(plan.totalUs - plan.tails[1].itemEndUs, sound[2].durationUs)
     }
 
     @Test
@@ -858,7 +947,7 @@ class CompositionBuilderTest {
         )
         val sequences = CompositionBuilder.toComposition(plan, emptyList(), null).sequences
         val tail = plan.tails.single()
-        val tailItem = sequences[1].editedMediaItems.single { !isGap(it) }
+        val tailItem = sequences[1].editedMediaItems.single { !isBlank(it) }
         val slow = slowMotionOf(tailItem)!!
         assertEquals(tail.itemStartUs, slow.windowStartUs)
         assertEquals(tail.itemEndUs, slow.windowEndUs)
@@ -1044,7 +1133,7 @@ class CompositionBuilderTest {
         val tail = plan.tails.single()
         // The tail is still its clip carried on - the same focus is the same focus - so it leads.
         assertEquals(100_000L, tail.leadUs)
-        val item = CompositionBuilder.toComposition(plan, emptyList(), null, subjectTracks).sequences[1].editedMediaItems.first { !isGap(it) }
+        val item = CompositionBuilder.toComposition(plan, emptyList(), null, subjectTracks).sequences[1].editedMediaItems.first { !isBlank(it) }
         val effects = item.effects.videoEffects
         val focused = effects.first() as FocusEffect
         assertTrue(effects.last() is TransitionEffect)
