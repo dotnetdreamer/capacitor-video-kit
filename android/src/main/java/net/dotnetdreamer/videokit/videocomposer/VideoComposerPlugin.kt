@@ -39,6 +39,7 @@ import com.getcapacitor.annotation.PermissionCallback
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.lang.ref.WeakReference
 import kotlin.math.max
@@ -129,9 +130,17 @@ class VideoComposerPlugin : Plugin() {
         JobRegistry.emitter = WeakReference(this)
         voiceRecorder = VoiceRecorder(appContext)
         RenderNotification.ensureChannel(appContext)
-        // labelMedia's model, where it comes from Play services, on its way before anything asks.
-        SceneLabeler.prepare(appContext)
-        MatteSegmenter.prepare(appContext)
+        pluginScope.launch {
+            // labelMedia's and the cutout's models, where they come from Play services, on their way
+            // before anything asks, but not while the app is starting: asked from the main thread it
+            // waited 294 ms on ML Kit's own thread on a Galaxy A13, and asked at once from here, the
+            // loading and checking of Play services' code for them took ~0.9 s of CPU beside the
+            // WebView's first page. A model asked for later is asked for again then anyway
+            // (notReadyReason, MatteSegmenter.ready).
+            delay(PREPARE_MODELS_AFTER_MS)
+            SceneLabeler.prepare(appContext)
+            MatteSegmenter.prepare(appContext)
+        }
         pluginScope.launch {
             JobFolders.sweep(appContext, System.currentTimeMillis())
             JobRegistry.sweep(android.os.SystemClock.elapsedRealtime())
@@ -2092,6 +2101,9 @@ class VideoComposerPlugin : Plugin() {
 
     companion object {
         private const val TAG = "VideoComposer"
+
+        /** How long after the plugin loads Play services are first asked for the ML Kit models. */
+        private const val PREPARE_MODELS_AFTER_MS = 10_000L
 
         const val MICROPHONE = "microphone"
         const val STORAGE = "storage"

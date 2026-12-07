@@ -50,10 +50,16 @@ const packageDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
  *
  * The two CommonJS ones are already CommonJS by the package root's silence, and are marked anyway
  * so that giving this package a `type` one day cannot silently invert them.
+ *
+ * The plugin's two also say it has no side effects, as the package root's `sideEffects` does: a
+ * bundler reads that field from the nearest package.json too, so a marker that named only the type
+ * hid the root's word from everything under it, and an app that imported one function from the
+ * package carried the whole plugin. lightsnip's start-up bundle had 325 kB of it for `webViewUrl`.
+ * Stencil's trees stay as the root has them, with side effects.
  */
 const MARKERS = [
-  ['plugin/esm', 'module'],
-  ['plugin/cjs', 'commonjs'],
+  ['plugin/esm', 'module', { sideEffects: false }],
+  ['plugin/cjs', 'commonjs', { sideEffects: false }],
   ['dist/esm', 'module'],
   ['dist/components', 'module'],
   ['dist/collection', 'module'],
@@ -73,8 +79,8 @@ const RENAMES = [
   ['loader/index.es2017.js', 'loader/index.es2017.mjs'],
 ];
 
-for (const [dir, type] of MARKERS) {
-  writeFileSync(join(packageDir, dir, 'package.json'), `${JSON.stringify({ type }, null, 2)}\n`);
+for (const [dir, type, more = {}] of MARKERS) {
+  writeFileSync(join(packageDir, dir, 'package.json'), `${JSON.stringify({ type, ...more }, null, 2)}\n`);
 }
 
 for (const [from, to] of RENAMES) {
