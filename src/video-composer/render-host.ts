@@ -23,7 +23,6 @@ import {
 import { behindWindows, buildPeopleMatteAsync, hasBehindLayers, peopleSourceKeys } from '../editor/people-matte';
 import { segmentLooks } from '../editor/track-looks';
 import { debugError } from '../host/debug';
-import { browserMatte, browserSubjects } from '../host/defaults';
 import {
   RenderFailedError,
   type EditorEncodeSupport,
@@ -35,9 +34,18 @@ import {
 import { readFileBlob } from '../host/read-file';
 
 import { batchIdRefusal } from './batch-id';
-import { RENDER_FEATURES, type ComposeFailureCode, type ComposeFocus, type ComposeMatte, type ComposeResult, type ComposeSpec, type RenderFeature } from './definitions';
+import {
+  RENDER_FEATURES,
+  type ComposeFailureCode,
+  type ComposeFocus,
+  type ComposeMatte,
+  type ComposeResult,
+  type ComposeSpec,
+  type FindMatteResult,
+  type RenderFeature,
+} from './definitions';
 import { VideoComposer } from './index';
-import { RenderInputError, withNativeRenderInputs } from './render-inputs';
+import { RenderInputError, withNativeFile, withNativeRenderInputs } from './render-inputs';
 
 /*
  * The editor's render host over the package's own composer, which every host was writing for
@@ -357,10 +365,10 @@ export function composerRenderHost(options: ComposerRenderHostOptions = {}): Com
  * failing a render that can still be made: the footage is drawn as it is, which is what the preview
  * on the same platform showed.
  *
- * On a phone, a source the page holds as a `blob:` URL is one the composer cannot open, so it was the
- * page that looked at it for the preview (`composerMediaHost`), and the page answers here too, from
- * the track it made then; that track is a `blob:` as well, which `withNativeRenderInputs` writes out
- * with the clip.
+ * On a phone, a source the page holds as a `blob:` URL - a template's freeze frame, a picture a host
+ * kept as bytes - is one the composer cannot open, so it is written out as a file for the search and
+ * deleted after ([withNativeFile]), as `composerMediaHost` does for the preview. It once went to the
+ * page's own search, which a phone app is not served, so a focused freeze was always drawn as it is.
  */
 async function subjectTracksFor(
   manifest: EditManifest,
@@ -389,10 +397,10 @@ async function subjectTracksFor(
 /**
  * The matte track of every source a cut-out segment plays, for what each keeps, from the composer's
  * `findMatte` - [subjectTracksFor]'s arrangement: at once for a source the editor has already looked
- * at, a search for one it has not, and the page's own answer for a source the page holds as a
- * `blob:`. A source with no matte to be had fails the render as `cutout`, naming the source, where a
- * focus without subjects is drawn as it is: a cutout drawn whole would post the very background the
- * customer took away, and the editor offers trying again, which looks again.
+ * at, a search for one it has not, and on a phone a source the page holds as a `blob:` written out as
+ * a file for its search. A source with no matte to be had fails the render as `cutout`, naming the
+ * source, where a focus without subjects is drawn as it is: a cutout drawn whole would post the very
+ * background the customer took away, and the editor offers trying again, which looks again.
  *
  * A photo layer's cutout is not here: it is drawn into the layer's bitmap, from the matte the
  * editor's raster context hands the rasteriser.
@@ -413,14 +421,10 @@ async function mattesFor(
   for (const [name, { key, target }] of wanted) {
     const uri = uriByKey.get(key);
     if (!uri) continue;
-    const source = sources.find(candidate => candidate.key === key);
-    const picture = source?.kind === 'image';
-    let found: Awaited<ReturnType<typeof browserMatte>> = null;
+    const picture = sources.find(candidate => candidate.key === key)?.kind === 'image';
+    let found: FindMatteResult | null = null;
     try {
-      found =
-        source && uri.startsWith('blob:') && Capacitor.isNativePlatform()
-          ? await browserMatte(source, target, () => undefined)
-          : await VideoComposer.findMatte({ uri, target, ...(picture ? { kind: 'image' as const } : {}) });
+      found = await withNativeFile(uri, file => VideoComposer.findMatte({ uri: file, target, ...(picture ? { kind: 'image' as const } : {}) }));
     } catch (error) {
       log('[composerRenderHost] no matte for a cut-out clip', error);
     }
@@ -431,19 +435,15 @@ async function mattesFor(
 }
 
 /**
- * One source's subject track: the composer's, or on a phone the page's own for a source it holds as a `blob:`
- * URL, which the composer cannot open ([subjectTracksFor] says why). Null where the platform has nothing to look
- * with, and for a source with no URL. Rejects as the search does.
+ * One source's subject track, the composer's: on a phone a source the page holds as a `blob:` URL is written out
+ * as a file for the search first ([subjectTracksFor] says why). Null where the platform has nothing to look with,
+ * and for a source with no URL. Rejects as the search does.
  */
 async function subjectsOf(key: string, uriByKey: ReadonlyMap<string, string>, sources: readonly EditorSource[]): Promise<SubjectTrackRef | null> {
   const uri = uriByKey.get(key);
   if (!uri) return null;
-  const source = sources.find(candidate => candidate.key === key);
-  const picture = source?.kind === 'image';
-  const found =
-    source && uri.startsWith('blob:') && Capacitor.isNativePlatform()
-      ? await browserSubjects(source, () => undefined)
-      : await VideoComposer.findSubjects({ uri, ...(picture ? { kind: 'image' as const } : {}) });
+  const picture = sources.find(candidate => candidate.key === key)?.kind === 'image';
+  const found = await withNativeFile(uri, file => VideoComposer.findSubjects({ uri: file, ...(picture ? { kind: 'image' as const } : {}) }));
   return found ? { uri: found.uri, subjects: found.subjects } : null;
 }
 

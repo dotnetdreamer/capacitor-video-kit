@@ -334,41 +334,102 @@ async function nativeDropPreviewProxies(keep: readonly EditorSource[]): Promise<
 }
 
 /**
- * [EditorMediaHost.findSubjects] on a phone: the composer's own search on the file itself, its
- * progress events for this file passed on as they come. Null where the phone has nothing to look
- * with - an Android app built without the segmenter, the iOS simulator - and the browser's search for
- * a source with no file behind it, which only the page can read.
+ * What the composer's searches read a source by on a phone: its file, or with none the `blob:` URL the
+ * page holds it as, which [searchOnFile] writes out as a file first. Null for a source the page plays
+ * from anywhere else - a web address - which no native call can open, so only the page can search it.
+ *
+ * A source with no file is no rare thing: a template's freeze frame is a still the page cut from the
+ * clip and holds as a `blob:` alone (`TemplateStills` in the app), and so is a picture a host kept as
+ * bytes. Those once went to the page's own search, MediaPipe's, which a phone app is not served
+ * (`labeling/` ships with a web deploy only, see `face-files.ts`), so every template with a cut-out
+ * freeze failed on a phone with "One of your cutouts could not be made", and every focus freeze was
+ * drawn unfocused.
  */
-async function nativeSubjects(source: EditorSource, onProgress: (progress: number) => void): Promise<FindSubjectsResult | null> {
-  if (!source.sourcePath) return await browserSubjects(source, onProgress);
-  const uri = source.sourcePath;
-  const listening = await VideoComposer.addListener('subjectsProgress', event => {
-    if (event.uri === uri) onProgress(event.progress);
-  });
-  try {
-    return await VideoComposer.findSubjects({ uri, ...(source.kind === 'image' ? { kind: 'image' as const } : {}) });
-  } catch (error) {
-    const code = (error as { code?: unknown } | null)?.code;
-    if (code === 'unsupported' || code === 'UNIMPLEMENTED') return null;
-    throw error;
-  } finally {
-    void listening.remove();
-  }
+function searchableUri(source: EditorSource): string | null {
+  if (source.sourcePath) return source.sourcePath;
+  return source.playbackUrl?.startsWith('blob:') ? source.playbackUrl : null;
 }
 
 /**
- * [EditorMediaHost.findMatte] on a phone: the composer's own search on the file itself, its progress
- * events for this file and target passed on as they come. Null where the phone has nothing to look
- * with - an Android app built with neither segmenter - and the browser's search for a source with no
- * file behind it, which only the page can read.
+ * The files written out for the searches running now, by the URL each was written from: a `blob:`
+ * URL is written out for each search of it, so one source can have two at once - its matte and its
+ * subjects - and each is let go of when its search has settled.
+ */
+const stagedSearches = new Map<string, Set<string>>();
+
+/**
+ * `search` on `uri` as a file the composer can open ([withNativeFile]): a `blob:` URL is written out
+ * for the search, which reads it once, and the file is deleted when the search has settled. While it
+ * runs the file is in [stagedSearches], so a stop that keeps the source keeps its search too
+ * ([keptSearches]): the composer stops searches by the files they are of, and a written-out file
+ * named nowhere in `keep` would be stopped as a search nobody wants any more.
+ */
+async function searchOnFile<T>(uri: string, search: (file: string) => Promise<T>): Promise<T> {
+  return await withNativeFile(uri, async file => {
+    if (file === uri) return await search(file);
+    let files = stagedSearches.get(uri);
+    if (!files) stagedSearches.set(uri, (files = new Set()));
+    files.add(file);
+    try {
+      return await search(file);
+    } finally {
+      files.delete(file);
+      if (files.size === 0) stagedSearches.delete(uri);
+    }
+  });
+}
+
+/** The files a stop must leave searching for `keep`: each source's own file, and any written out for it ([searchOnFile]). */
+function keptSearches(keep: readonly EditorSource[]): string[] {
+  const files = new Set<string>();
+  for (const source of keep) {
+    if (source.sourcePath) files.add(source.sourcePath);
+    const uri = searchableUri(source);
+    for (const file of (uri && stagedSearches.get(uri)) || []) files.add(file);
+  }
+  return [...files];
+}
+
+/**
+ * [EditorMediaHost.findSubjects] on a phone: the composer's own search on the source's file, a
+ * `blob:` URL written out as one first ([searchOnFile]), its progress events for that file passed on
+ * as they come. Null where the phone has nothing to look with - an Android app built without the
+ * segmenter, the iOS simulator - and the browser's search for a source only the page can read
+ * ([searchableUri]).
+ */
+async function nativeSubjects(source: EditorSource, onProgress: (progress: number) => void): Promise<FindSubjectsResult | null> {
+  const searchable = searchableUri(source);
+  if (!searchable) return await browserSubjects(source, onProgress);
+  return await searchOnFile(searchable, async uri => {
+    const listening = await VideoComposer.addListener('subjectsProgress', event => {
+      if (event.uri === uri) onProgress(event.progress);
+    });
+    try {
+      return await VideoComposer.findSubjects({ uri, ...(source.kind === 'image' ? { kind: 'image' as const } : {}) });
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code;
+      if (code === 'unsupported' || code === 'UNIMPLEMENTED') return null;
+      throw error;
+    } finally {
+      void listening.remove();
+    }
+  });
+}
+
+/**
+ * [EditorMediaHost.findMatte] on a phone: the composer's own search on the source's file, a `blob:`
+ * URL written out as one first ([searchOnFile]), its progress events for that file and target passed
+ * on as they come. Null where the phone has nothing to look with - an Android app built with neither
+ * segmenter - and the browser's search for a source only the page can read ([searchableUri]).
+ *
+ * A photo layer the editor's default picker read in - and one a draft brought back - is a `blob:` URL
+ * in `sourcePath` itself; before it was written out, the search was handed the blob's name and failed,
+ * every time, so no photo was ever cut out on a phone.
  */
 async function nativeMatte(source: EditorSource, target: MatteTarget, onProgress: (stage: MatteStage, progress: number) => void): Promise<FindMatteResult | null> {
-  if (!source.sourcePath) return await browserMatte(source, target, onProgress);
-  // A photo layer the editor's default picker read in - and one a draft brought back - is a `blob:`
-  // URL the page holds, which no native call can open: it is written out as a file for the search,
-  // which reads it once, and the file is deleted after (withNativeFile). Before that the search was
-  // handed the blob's name and failed, every time, so no photo was ever cut out on a phone.
-  return await withNativeFile(source.sourcePath, async uri => {
+  const searchable = searchableUri(source);
+  if (!searchable) return await browserMatte(source, target, onProgress);
+  return await searchOnFile(searchable, async uri => {
     const listening = await VideoComposer.addListener('matteProgress', event => {
       if (event.uri === uri && event.target === target) onProgress(event.stage, event.progress);
     });
@@ -384,19 +445,19 @@ async function nativeMatte(source: EditorSource, target: MatteTarget, onProgress
   });
 }
 
-/** [EditorMediaHost.stopFindingMattes] on a phone, by the files the searches are of. Quiet, like a drop of copies. */
+/** [EditorMediaHost.stopFindingMattes] on a phone, by the files the searches are of ([keptSearches]). Quiet, like a drop of copies. */
 async function nativeStopFindingMattes(keep: readonly EditorSource[]): Promise<void> {
   try {
-    await VideoComposer.stopFindingMattes({ keep: keep.flatMap(source => (source.sourcePath ? [source.sourcePath] : [])) });
+    await VideoComposer.stopFindingMattes({ keep: keptSearches(keep) });
   } catch (error) {
     debugWarn('[composer stopFindingMattes]', error);
   }
 }
 
-/** [EditorMediaHost.stopFindingSubjects] on a phone, by the files the searches are of. Quiet, like a drop of copies. */
+/** [EditorMediaHost.stopFindingSubjects] on a phone, by the files the searches are of ([keptSearches]). Quiet, like a drop of copies. */
 async function nativeStopFindingSubjects(keep: readonly EditorSource[]): Promise<void> {
   try {
-    await VideoComposer.stopFindingSubjects({ keep: keep.flatMap(source => (source.sourcePath ? [source.sourcePath] : [])) });
+    await VideoComposer.stopFindingSubjects({ keep: keptSearches(keep) });
   } catch (error) {
     debugWarn('[composer stopFindingSubjects]', error);
   }

@@ -33,7 +33,7 @@ const bridge = vi.hoisted(() => ({
   releaseRenderInputs: vi.fn<(options: { uris: string[] }) => Promise<void>>(),
   findSubjects: vi.fn<(options: FindSubjectsOptions) => Promise<FindSubjectsResult>>(),
   findMatte: vi.fn<(options: FindMatteOptions) => Promise<FindMatteResult>>(),
-  /** The page's own search, `browserSubjects`: what a phone asks about a clip it holds as a blob. */
+  /** The page's own search, `browserSubjects`: never what a phone asks, since a phone app is not served MediaPipe. */
   pageSubjects: vi.fn<(source: EditorSource) => Promise<FindSubjectsResult | null>>(),
 }));
 
@@ -326,6 +326,29 @@ describe('composerRenderHost: cutout', () => {
     expect(failure).toMatchObject({ code: 'cutout', sourceKey: CLIP.key });
     expect(bridge.compose).not.toHaveBeenCalled();
   });
+
+  /*
+   * A template's cut-out freeze is a still the page holds as a blob alone. It once went to the page's
+   * own search, which a phone app is not served, so every such template failed on a phone as `cutout`.
+   */
+  it('writes a cut-out picture a phone holds only as a blob out as a file for its search, and deletes that file after', async () => {
+    bridge.native = true;
+    const still: EditorSource = { key: 'a', fileName: 'still.jpg', kind: 'image', playbackUrl: 'blob:capacitor://localhost/still' };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({ ok: true, status: 200, blob: async () => new Blob(['JPEG'], { type: 'image/jpeg' }) })),
+    );
+    let files = 0;
+    bridge.stageRenderInput.mockImplementation(async ({ uri, extension }) => ({ uri: uri ?? `file:///tmp/videokit-render-inputs/${++files}${extension ? `.${extension}` : ''}` }));
+    bridge.findMatte.mockResolvedValue({ ...MATTE, kind: 'image', frames: 1, durationMs: 0 });
+    finishing();
+
+    await host().render(cutOut([still]));
+    expect(bridge.findMatte).toHaveBeenCalledWith({ uri: 'file:///tmp/videokit-render-inputs/1.jpeg', target: 'subject', kind: 'image' });
+    expect(bridge.releaseRenderInputs).toHaveBeenNthCalledWith(1, { uris: ['file:///tmp/videokit-render-inputs/1.jpeg'] });
+    expect(composed().clips[0]!.uri).toBe('file:///tmp/videokit-render-inputs/2.jpeg');
+    expect(composed().clips[0]!.cutout).toMatchObject({ uri: MATTE.uri });
+  });
 });
 
 describe('composerRenderHost: focus', () => {
@@ -378,28 +401,35 @@ describe('composerRenderHost: focus', () => {
     expect(log).toHaveBeenCalledWith(expect.stringContaining('no subjects for a focused clip'), failure);
   });
 
-  /* The composer cannot open a blob, so the page searched it for the preview and answers here too. */
-  it('has the page search a clip a phone holds only as a blob, and stages the track with the clip', async () => {
+  /*
+   * The composer cannot open a blob, so it is written out for the search. The page's own search, which
+   * this once was, is not served to a phone app: a template's focused freeze was always drawn as it is.
+   */
+  it('writes a clip a phone holds only as a blob out as a file for its search, and deletes that file after', async () => {
     bridge.native = true;
     const page: EditorSource = { key: 'a', fileName: 'a.mp4', playbackUrl: 'blob:capacitor://localhost/42' };
-    bridge.pageSubjects.mockResolvedValue(found('blob:capacitor://localhost/track'));
-    vi.stubGlobal('fetch', vi.fn(async (uri: string) => ({ ok: true, status: 200, blob: async () => new Blob([uri], { type: uri.endsWith('42') ? 'video/mp4' : 'application/octet-stream' }) })));
+    bridge.findSubjects.mockResolvedValue(found('file:///cache/subjects/a.vkst'));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({ ok: true, status: 200, blob: async () => new Blob(['clip'], { type: 'video/mp4' }) })),
+    );
     let files = 0;
     bridge.stageRenderInput.mockImplementation(async ({ uri, extension }) => ({ uri: uri ?? `file:///tmp/videokit-render-inputs/${++files}${extension ? `.${extension}` : ''}` }));
     finishing();
 
     await host().render(focused([page]));
-    expect(bridge.findSubjects).not.toHaveBeenCalled();
-    expect(bridge.pageSubjects).toHaveBeenCalledWith(page);
-    expect(composed().clips[0]!.uri).toBe('file:///tmp/videokit-render-inputs/1.mp4');
-    expect(composed().clips[0]!.focus?.uri).toBe('file:///tmp/videokit-render-inputs/2');
+    expect(bridge.findSubjects).toHaveBeenCalledWith({ uri: 'file:///tmp/videokit-render-inputs/1.mp4' });
+    expect(bridge.releaseRenderInputs).toHaveBeenNthCalledWith(1, { uris: ['file:///tmp/videokit-render-inputs/1.mp4'] });
+    expect(bridge.pageSubjects).not.toHaveBeenCalled();
+    expect(composed().clips[0]!.uri).toBe('file:///tmp/videokit-render-inputs/2.mp4');
+    expect(composed().clips[0]!.focus?.uri).toBe('file:///cache/subjects/a.vkst');
   });
 
-  it('draws that clip as it is when the page has nothing to look with', async () => {
+  it('draws that clip as it is when the composer has nothing to look with', async () => {
     bridge.native = true;
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, blob: async () => new Blob(['clip'], { type: 'video/mp4' }) })));
     bridge.stageRenderInput.mockResolvedValue({ uri: 'file:///tmp/videokit-render-inputs/1.mp4' });
-    bridge.pageSubjects.mockResolvedValue(null);
+    bridge.findSubjects.mockRejectedValue(Object.assign(new Error('unsupported'), { code: 'unsupported' }));
     finishing();
 
     await host().render(focused([{ key: 'a', fileName: 'a.mp4', playbackUrl: 'blob:capacitor://localhost/42' }]));

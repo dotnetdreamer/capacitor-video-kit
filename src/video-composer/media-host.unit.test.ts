@@ -770,11 +770,73 @@ describe('looking for subjects', () => {
       expect(removed.count).toBe(3);
     });
 
+    /*
+     * A template's freeze frame is a still the page holds as a blob alone. It once went to the page's
+     * own search, which a phone app is not served, so every focused freeze was drawn unfocused.
+     */
+    it('writes a source the page holds as a blob out as a file, asks the composer about that file, and deletes it after', async () => {
+      const staged = 'file:///app/tmp/videokit-render-inputs/1.jpg';
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => ({ ok: true, status: 200, blob: async () => new Blob(['JPEG'], { type: 'image/jpeg' }) })),
+      );
+      kit.composer.stageRenderInput.mockResolvedValue({ uri: staged });
+      kit.composer.releaseRenderInputs.mockResolvedValue(undefined);
+      const { added } = listeners();
+      let finish!: (result: FindSubjectsResult) => void;
+      kit.composer.findSubjects.mockReturnValue(new Promise(resolve => (finish = resolve)));
+      const progress: number[] = [];
+
+      const still: EditorSource = { key: 'still-1', fileName: 'still.jpg', kind: 'image', playbackUrl: 'blob:capacitor://localhost/still' };
+      const { host, browser } = build();
+      const search = host.findSubjects!(still, value => progress.push(value));
+      await vi.waitFor(() => expect(kit.composer.findSubjects).toHaveBeenCalledWith({ uri: staged, kind: 'image' }));
+      added[0]!({ uri: staged, progress: 0.5 });
+      expect(kit.composer.releaseRenderInputs).not.toHaveBeenCalled();
+      finish(FOUND);
+
+      await expect(search).resolves.toBe(FOUND);
+      expect(progress).toEqual([0.5]);
+      expect(kit.composer.releaseRenderInputs).toHaveBeenCalledWith({ uris: [staged] });
+      expect(browser.findSubjects).not.toHaveBeenCalled();
+    });
+
     /* Null here: a test's page has no MediaPipe, which the page's search answers as nothing to look with. */
-    it('leaves a source with no path to the page, and asks the composer nothing', async () => {
-      const search = build().host.findSubjects!({ key: 'clip-2', fileName: 'web.mp4', playbackUrl: 'blob:clip-2' }, () => undefined);
-      await expect(search).resolves.toBeNull();
+    it('leaves a source the page plays from a web address to the page, and asks the composer nothing', async () => {
+      const web: EditorSource = { key: 'clip-2', fileName: 'web.mp4', playbackUrl: 'https://example.com/web.mp4' };
+      const { host } = build();
+      await expect(host.findSubjects!(web, () => undefined)).resolves.toBeNull();
       expect(kit.composer.findSubjects).not.toHaveBeenCalled();
+      expect(kit.composer.stageRenderInput).not.toHaveBeenCalled();
+    });
+
+    /* The composer stops searches by their files: a written-out file named nowhere in `keep` would be stopped. */
+    it('keeps the search of a kept source the page holds as a blob, by the file written out for it', async () => {
+      const staged = 'file:///app/tmp/videokit-render-inputs/2.jpg';
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => ({ ok: true, status: 200, blob: async () => new Blob(['JPEG'], { type: 'image/jpeg' }) })),
+      );
+      kit.composer.stageRenderInput.mockResolvedValue({ uri: staged });
+      kit.composer.releaseRenderInputs.mockResolvedValue(undefined);
+      kit.composer.stopFindingSubjects.mockResolvedValue({ stopped: 0 });
+      listeners();
+      let finish!: (result: FindSubjectsResult) => void;
+      kit.composer.findSubjects.mockReturnValue(new Promise(resolve => (finish = resolve)));
+      const still: EditorSource = { key: 'still-1', fileName: 'still.jpg', kind: 'image', playbackUrl: 'blob:capacitor://localhost/still' };
+      const { host } = build();
+
+      const search = host.findSubjects!(still, () => undefined);
+      await vi.waitFor(() => expect(kit.composer.findSubjects).toHaveBeenCalled());
+      await host.stopFindingSubjects!([CLIP, still]);
+      expect(kit.composer.stopFindingSubjects).toHaveBeenLastCalledWith({ keep: [CLIP.sourcePath, staged] });
+      await host.stopFindingSubjects!([CLIP]);
+      expect(kit.composer.stopFindingSubjects).toHaveBeenLastCalledWith({ keep: [CLIP.sourcePath] });
+
+      finish(FOUND);
+      await search;
+      await host.stopFindingSubjects!([CLIP, still]);
+      expect(kit.composer.stopFindingSubjects).toHaveBeenLastCalledWith({ keep: [CLIP.sourcePath] });
     });
 
     it('stops the searches of every file but those kept, and never rejects', async () => {
@@ -948,6 +1010,26 @@ describe('looking for a matte on a phone', () => {
     await expect(build().host.findMatte?.(photo, 'subject', () => undefined)).resolves.toEqual(FOUND);
     expect(kit.composer.findMatte).toHaveBeenCalledWith({ uri: STAGED, target: 'subject', kind: 'image' });
     expect(kit.composer.releaseRenderInputs).toHaveBeenCalledWith({ uris: [STAGED] });
+  });
+
+  /* A template's cut-out freeze: once sent to the page's search, which a phone app is not served, so every such template failed. */
+  it('writes a freeze frame the page holds only as a blob out as a file for the search too', async () => {
+    const still: EditorSource = { key: 'still-clip-1-0-1240', fileName: 'still.jpg', kind: 'image', playbackUrl: 'blob:capacitor://localhost/still' };
+
+    await expect(build().host.findMatte?.(still, 'subject', () => undefined)).resolves.toEqual(FOUND);
+    expect(kit.composer.findMatte).toHaveBeenCalledWith({ uri: STAGED, target: 'subject', kind: 'image' });
+    expect(kit.composer.releaseRenderInputs).toHaveBeenCalledWith({ uris: [STAGED] });
+  });
+
+  it('asks the composer nothing about a source the page plays from a web address', async () => {
+    const web: EditorSource = { key: 'web-1', fileName: 'web.mp4', playbackUrl: 'https://example.com/web.mp4' };
+
+    await build()
+      .host.findMatte?.(web, 'subject', () => undefined)
+      .catch(() => null);
+
+    expect(kit.composer.findMatte).not.toHaveBeenCalled();
+    expect(kit.composer.stageRenderInput).not.toHaveBeenCalled();
   });
 
   it('searches a file where it is, staging nothing', async () => {
