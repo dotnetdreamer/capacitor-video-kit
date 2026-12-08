@@ -104,6 +104,8 @@ android {
         versionCode 1
         versionName "1.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        // What a host's R8 has to keep for the kit's dependencies, applied when the host minifies.
+        consumerProguardFiles 'consumer-rules.pro'
     }
     buildTypes {
         release {

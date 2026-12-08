@@ -111,6 +111,7 @@
     "android/src/nocutout/",
     "android/build.gradle",
     "android/proguard-rules.pro",
+    "android/consumer-rules.pro",
     "mcp/**",
     "!dist/collection/assets"
   ],

@@ -67,8 +67,9 @@ tarball and the symlinked checkout carry the same thing.
 
 `files` carries the documentation in `docs/`, both builds, `plugin/` and `dist/` with `loader/`, the three framework wrappers as
 `angular/`, `react/` and `vue/`, and the native sources the Capacitor CLI reads: `ios/Sources/`,
-`Package.swift`, `CapacitorVideoKit.podspec`, `android/src/main/`, `android/build.gradle` and
-`android/proguard-rules.pro`. No `src/`, no `packages/`, no tests, no configuration. A native app can
+`Package.swift`, `CapacitorVideoKit.podspec`, `android/src/main/`, `android/build.gradle`,
+`android/proguard-rules.pro` and `android/consumer-rules.pro`, the rules a minifying host's R8 takes
+from the kit. No `src/`, no `packages/`, no tests, no configuration. A native app can
 install the tarball and `npx cap sync` it.
 
 The wrapper directories are why `prepare` runs the whole `build` rather than `build:package`. `npm
