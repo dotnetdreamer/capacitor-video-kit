@@ -22,15 +22,20 @@ let package = Package(
             targets: ["CapacitorVideoKitCore"])
     ],
     dependencies: [
-        .package(url: "https://github.com/ionic-team/capacitor-swift-pm.git", from: "8.0.0")
+        // Capacitor 9's form, the line @capacitor/app ships. A host's `npx cap sync ios` rewrites it,
+        // and the product's `package:` below, to the host's own @capacitor/ios (a path package named
+        // "capacitor-ios", reached through the link the sync keeps in CapApp-SPM/symlinks), so SwiftPM
+        // sees one Capacitor. The CLI finds a plugin through its real path, so a host that installs
+        // this checkout with `file:` gets that rewrite in this file: keep it out of commits here.
+        // Nothing here imports Cordova, so no Cordova product.
+        .package(url: "https://github.com/ionic-team/capacitor.git", from: "9.0.0")
     ],
     targets: [
         // Both plugin classes live in one target; Capacitor registers each @objc class separately.
         .target(
             name: "CapacitorVideoKitCore",
             dependencies: [
-                .product(name: "Capacitor", package: "capacitor-swift-pm"),
-                .product(name: "Cordova", package: "capacitor-swift-pm")
+                .product(name: "Capacitor", package: "capacitor")
             ],
             path: "ios/Sources/CapacitorVideoKitCore"),
         // Runs on an iOS Simulator only - the module imports UIKit and links Capacitor's iOS

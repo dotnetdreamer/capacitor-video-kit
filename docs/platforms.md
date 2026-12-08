@@ -32,9 +32,9 @@ SwiftPM host compiles. Three things in it are not choices. The name is one: the 
 dropping the `@`, treating every `/` and `-` as a word break and uppercasing each word that follows
 one (`fixName` in `@capacitor/cli`); CocoaPods then looks for a podspec of exactly that name at the
 package root, so `capacitor-video-kit` can only ever be `CapacitorVideoKit.podspec`. A rename of
-the npm package is a rename of this file and of the SwiftPM package and product. The single `s.dependency 'Capacitor'` is another: `Package.swift` names the
-`Capacitor` and `Cordova` products separately, while the `Capacitor` pod already depends on
-`CapacitorCordova`, whose module name is `Cordova`. And the deployment target is the third, because
+the npm package is a rename of this file and of the SwiftPM package and product. The single `s.dependency 'Capacitor'` is another: it is the one product `Package.swift`
+depends on, and nothing in the kit imports `Cordova`, which Capacitor 9's `Capacitor` pod no longer
+brings with it. And the deployment target is the third, because
 two hosts of the same package disagreeing about what it runs on is a bug that only one of them sees.
 
 `files` in `package.json` decides whether a tarball install carries that podspec, the same way it

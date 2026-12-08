@@ -52,22 +52,29 @@ which is an optional peer dependency and is not installed for you.
 One npm package registers both plugin classes: the Capacitor CLI scans every `.kt` under
 `android/src/main` and emits an entry per `@CapacitorPlugin` it finds.
 
-Gradle versions come from the host's `android/variables.gradle` (`kotlin_version`, `media3Version`,
+Gradle versions come from the host's `android/variables.gradle` (`media3Version`,
 `workManagerVersion`, `okhttpVersion`, `kotlinxCoroutinesVersion`), with the plugin's own pins as a
-fallback.
+fallback. The kit's Kotlin is compiled by the host's Android Gradle plugin, since AGP 9 compiles
+Kotlin itself, so the host needs AGP 9 or later: Capacitor 9's template ships 9.4.1.
+
+On a SwiftPM host, Capacitor 9's `npx cap sync ios` rewrites the Capacitor line of every plugin's
+`Package.swift` to the host's own `@capacitor/ios`, and it finds a plugin through its real path. With
+a sibling checkout that rewrite lands in this repository's `Package.swift`. It describes the host,
+not this package: leave it out of commits here.
 
 ## iOS deployment target
 
-`Package.swift` and `CapacitorVideoKit.podspec` both declare iOS 16, and both iOS templates
-`@capacitor/cli` 8.5.0 unpacks, the SwiftPM one and the CocoaPods one, set
-`IPHONEOS_DEPLOYMENT_TARGET = 15.0` in all four build configurations, the CocoaPods one adding
-`platform :ios, '15.0'` to the Podfile as well. So a stock app stops on its first build until that
-deployment target is raised. Where it stops depends on the
-package manager, and neither message names the line to change.
+`Package.swift` and `CapacitorVideoKit.podspec` both declare iOS 16, the floor both iOS templates of
+`@capacitor/cli` 9 set: `IPHONEOS_DEPLOYMENT_TARGET = 16.0` in all four build configurations, and
+`platform :ios, '16.0'` in the CocoaPods one's Podfile. So an app made with Capacitor 9 builds as it
+is. An app made from an older template and upgraded in place keeps the 15.0 that 8.5.0's templates
+set, and stops on its first build until that deployment target is raised. Where it stops depends on
+the package manager, and neither message names the line to change. Both messages below were
+recorded on Capacitor 8.5.0.
 
-**SwiftPM resolves the graph and then refuses to plan the build.** `xcodebuild` fetches
-`capacitor-swift-pm`, lists `CapacitorVideoKit` under `Resolved source packages`, and fails before the
-first `SwiftCompile`:
+**SwiftPM resolves the graph and then refuses to plan the build.** `xcodebuild` resolves Capacitor's
+package (on 8.5.0 it fetched `capacitor-swift-pm`), lists `CapacitorVideoKit` under
+`Resolved source packages`, and fails before the first `SwiftCompile`:
 
 ```
 error: The package product 'CapacitorVideoKit' requires minimum platform version 16.0 for the iOS

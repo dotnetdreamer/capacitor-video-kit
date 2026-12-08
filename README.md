@@ -16,12 +16,12 @@ Use it with React, Vue, Angular, or plain JavaScript on Android, iOS, and the we
 
 | Platform | Rendering | Publishing |
 |---|---|---|
-| Android (API 24+ by default) | Media3 Transformer | WorkManager background uploads |
+| Android (API 26+ by default) | Media3 Transformer | WorkManager background uploads |
 | iOS 16+ | AVFoundation; app must stay in the foreground while rendering | Background URLSession; requires AppDelegate setup |
 | Web | WebCodecs, with a MediaRecorder fallback | Uploads while the page is open; staged files can resume after reload |
 
 - Node.js **20.19+** to build the package
-- **Capacitor 8+** for the plugin entry point, including its web implementation The editor-only entry points work without Capacitor
+- **Capacitor 9+** for the plugin entry point, including its web implementation The editor-only entry points work without Capacitor
 - Editor consumers install `@preact/signals-core`, plus their chosen framework TypeScript consumers of the components also need `@stencil/core`
 
 Android has recorded device checks; iOS has build and simulator coverage, with device validation still outstanding

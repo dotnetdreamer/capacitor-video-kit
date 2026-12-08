@@ -26,8 +26,8 @@ Pod::Spec.new do |s|
   # and one that installs through SwiftPM compile the same Swift, and the floor is held by
   # AVAssetImageGenerator.image(at:) and images(for:) in Thumbnailer.swift.
   s.ios.deployment_target = '16.0'
-  # CapacitorCordova, whose module is `Cordova`, arrives as a dependency of Capacitor itself, which
-  # is why Package.swift names two products here and this names one.
+  # Capacitor alone, the one product Package.swift names: nothing here imports Cordova, and since
+  # Capacitor 9 the Capacitor pod no longer brings CapacitorCordova with it.
   s.dependency 'Capacitor'
   s.swift_version = '5.1'
 end
