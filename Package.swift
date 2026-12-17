@@ -28,14 +28,14 @@ let package = Package(
         // sees one Capacitor. The CLI finds a plugin through its real path, so a host that installs
         // this checkout with `file:` gets that rewrite in this file: keep it out of commits here.
         // Nothing here imports Cordova, so no Cordova product.
-        .package(url: "https://github.com/ionic-team/capacitor.git", from: "9.0.0")
+        .package(name: "capacitor-ios", path: "../lighsnip/ios/App/CapApp-SPM/symlinks/capacitor-ios")
     ],
     targets: [
         // Both plugin classes live in one target; Capacitor registers each @objc class separately.
         .target(
             name: "CapacitorVideoKitCore",
             dependencies: [
-                .product(name: "Capacitor", package: "capacitor")
+                .product(name: "Capacitor", package: "capacitor-ios")
             ],
             path: "ios/Sources/CapacitorVideoKitCore"),
         // Runs on an iOS Simulator only - the module imports UIKit and links Capacitor's iOS
