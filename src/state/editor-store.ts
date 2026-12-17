@@ -692,7 +692,7 @@ export class EditorStore {
    * nothing ever drew. The first timeline to appear measures everything the post has, as before.
    */
   readonly waveformViewers = signal(0);
-  readonly maxClips = signal(10);
+  readonly maxClips = signal(100);
 
   /* -- the edit ---------------------------------------------------------------------------- */
 

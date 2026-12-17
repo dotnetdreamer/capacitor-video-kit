@@ -564,7 +564,7 @@ One element, four properties, two events.
 |---|---|---|---|
 | `sources` | `readonly EditorSource[]` | required | What the customer is editing. The editor hands these same objects back and never reads a field it did not put there, so a host can carry its own on them. |
 | `manifest` | `EditManifest` | a straight cut of `sources` | A previous edit of these same sources, when the customer is stepping back into one. |
-| `maxSources` | `number` | `10` | When Add stops offering itself. |
+| `maxSources` | `number` | `100` | When Add stops offering itself. |
 | `host` | `VideoEditorHost` | the browser defaults | The door to the device: pickers, the encoder, the keyboard, the back button. Absent is a real editor, not a degraded one. |
 
 | Event | Detail | When |
@@ -675,7 +675,7 @@ defineVideoEditor();
 
 const editor = document.createElement('ve-editor');
 editor.sources = SOURCES;
-editor.maxSources = 10;
+editor.maxSources = 100;
 editor.addEventListener('veDone', (event) => showResult(event.detail));
 editor.addEventListener('veCancel', (event) => showCancelled(event.detail));
 document.getElementById('stage').replaceChildren(editor);
@@ -752,7 +752,7 @@ export function EditorScreen({ onDone }: { onDone: (result: VideoEditorResult) =
   return (
     <VeEditor
       sources={SOURCES}
-      maxSources={10}
+      maxSources={100}
       onVeDone={(event) => onDone(event.detail)}
       onVeCancel={() => history.back()}
     />
@@ -786,7 +786,7 @@ function onDone(event: CustomEvent<VideoEditorResult>) {
 </script>
 
 <template>
-  <VeEditor :sources="sources" :max-sources="10" @veDone="onDone" />
+  <VeEditor :sources="sources" :max-sources="100" @veDone="onDone" />
 </template>
 ```
 
@@ -813,7 +813,7 @@ import type { EditorSource, VideoEditorResult } from 'capacitor-video-kit/ui';
   template: `
     <ve-editor
       [sources]="sources"
-      [maxSources]="10"
+      [maxSources]="100"
       (veDone)="onDone($event)"
       (veCancel)="onCancel()"
     ></ve-editor>

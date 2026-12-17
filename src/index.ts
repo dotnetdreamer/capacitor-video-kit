@@ -18,7 +18,7 @@
  * const editor = document.createElement('ve-editor');
  * editor.sources = clips;                // the sources the step before left
  * editor.manifest = previousEdit;        // optional, when stepping back into an edit
- * editor.maxSources = 10;
+ * editor.maxSources = 100;
  * editor.host = { media, render, platform };
  * editor.addEventListener('veDone', (event) => post(event.detail));
  * editor.addEventListener('veCancel', () => back());

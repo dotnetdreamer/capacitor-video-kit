@@ -107,7 +107,7 @@ export class VeEditor {
    * How many sources may end up on the post, which is what "add" asks before offering itself. The
    * public word is sources; inside, the store says clips for the same thing.
    */
-  @Prop() maxSources = 10;
+  @Prop() maxSources = 100;
 
   /**
    * Everything the editor cannot do for itself: the pickers, the duration probe, the filmstrip, the
